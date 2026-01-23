@@ -84,7 +84,7 @@ public final class QuickJSEngine: @unchecked Sendable {
             return nil
         }
         
-        evaluate("""
+        try? evaluate("""
             globalThis.console = {
                 log: function() {
                     __native_log__.apply(null, Array.prototype.slice.call(arguments));
@@ -110,7 +110,7 @@ public final class QuickJSEngine: @unchecked Sendable {
             return 0
         }
         
-        evaluate("""
+        try? evaluate("""
             globalThis.setTimeout = function(callback, delay) {
                 // 简化实现：立即将回调加入 microtask 队列
                 Promise.resolve().then(callback);
@@ -130,7 +130,7 @@ public final class QuickJSEngine: @unchecked Sendable {
     
     private func setupModuleSystem() {
         // CommonJS 风格的模块系统
-        evaluate("""
+        try? evaluate("""
             globalThis.__modules__ = {};
             
             globalThis.require = function(name) {
@@ -176,7 +176,7 @@ public final class QuickJSEngine: @unchecked Sendable {
     
     /// 执行 JavaScript 代码
     @discardableResult
-    public func evaluate(_ code: String, filename: String = "eval") -> Any? {
+    public func evaluate(_ code: String, filename: String = "eval") throws -> Any? {
         let result = code.withCString { codePtr in
             filename.withCString { filenamePtr in
                 JS_Eval(context, codePtr, strlen(codePtr), filenamePtr, Int32(JS_EVAL_TYPE_GLOBAL))
@@ -188,9 +188,9 @@ public final class QuickJSEngine: @unchecked Sendable {
         
         // 检查异常
         if JS_IsException(result) {
-            handleException()
+            let error = getException() ?? QuickJSError.evaluationFailed
             JS_FreeValue(context, result)
-            return nil
+            throw error
         }
         
         let value = convertToSwift(result)
@@ -200,7 +200,7 @@ public final class QuickJSEngine: @unchecked Sendable {
     
     /// 执行 JavaScript 代码（模块模式）
     @discardableResult
-    public func evaluateModule(_ code: String, filename: String = "module") -> Any? {
+    public func evaluateModule(_ code: String, filename: String = "module") throws -> Any? {
         let result = code.withCString { codePtr in
             filename.withCString { filenamePtr in
                 JS_Eval(context, codePtr, strlen(codePtr), filenamePtr,
@@ -211,9 +211,9 @@ public final class QuickJSEngine: @unchecked Sendable {
         executePendingJobs()
         
         if JS_IsException(result) {
-            handleException()
+            let error = getException() ?? QuickJSError.evaluationFailed
             JS_FreeValue(context, result)
-            return nil
+            throw error
         }
         
         let value = convertToSwift(result)
@@ -649,26 +649,32 @@ public final class QuickJSEngine: @unchecked Sendable {
     
     // MARK: - Error Handling
     
-    private func handleException() {
+    private func getException() -> QuickJSError? {
         let exception = JS_GetException(context)
         defer { JS_FreeValue(context, exception) }
         
         if let errorStr = JS_ToCString(context, exception) {
             let error = String(cString: errorStr)
             JS_FreeCString(context, errorStr)
-            print("❌ JS Error: \(error)")
             
-            // 打印堆栈
+            // 获取堆栈
+            var stackMessage = ""
             let stackProp = "stack".withCString { JS_GetPropertyStr(context, exception, $0) }
             if !JS_IsUndefined(stackProp) {
                 if let stackStr = JS_ToCString(context, stackProp) {
-                    let stack = String(cString: stackStr)
+                    stackMessage = String(cString: stackStr)
                     JS_FreeCString(context, stackStr)
-                    print("  Stack:\n\(stack)")
                 }
             }
             JS_FreeValue(context, stackProp)
+            
+            print("❌ JS Error: \(error)\n\(stackMessage)")
+            return QuickJSError.jsException(error) // Can include stack if we want
         }
+        return nil
+    }
+    private func handleException() {
+        _ = getException()
     }
     
     // MARK: - Module Loading
@@ -680,7 +686,7 @@ public final class QuickJSEngine: @unchecked Sendable {
             return exports
         }
         
-        evaluate("""
+        try? evaluate("""
             registerModule('\(name)', function(module, exports, require) {
                 var nativeExports = __registerModule_\(name)__();
                 for (var key in nativeExports) {
@@ -693,7 +699,7 @@ public final class QuickJSEngine: @unchecked Sendable {
     /// 加载并执行 JavaScript 文件
     public func loadScript(from url: URL) throws {
         let code = try String(contentsOf: url, encoding: .utf8)
-        evaluate(code, filename: url.lastPathComponent)
+        try evaluate(code, filename: url.lastPathComponent)
     }
     
     /// 加载并执行 Bundle 中的 JavaScript 文件
@@ -705,30 +711,30 @@ public final class QuickJSEngine: @unchecked Sendable {
     }
     
     /// 加载并注册 CommonJS 模块 (支持 require('name'))
-    public func loadCommonJSModule(name: String, code: String) {
+    public func loadCommonJSModule(name: String, code: String) throws {
         // 保存旧的 module/exports
-        evaluate("var __old_module = globalThis.module; var __old_exports = globalThis.exports;")
+        try evaluate("var __old_module = globalThis.module; var __old_exports = globalThis.exports;")
         
         // 重置 module/exports
-        evaluate("globalThis.exports = {}; globalThis.module = { exports: globalThis.exports };")
+        try evaluate("globalThis.exports = {}; globalThis.module = { exports: globalThis.exports };")
         
         // 执行代码
-        evaluate(code, filename: name)
+        try evaluate(code, filename: name)
         
         // 注册模块
-        evaluate("globalThis.__modules__['\(name)'] = globalThis.module;")
+        try evaluate("globalThis.__modules__['\(name)'] = globalThis.module;")
         
         // 恢复
-        evaluate("globalThis.module = __old_module; globalThis.exports = __old_exports;")
+        try evaluate("globalThis.module = __old_module; globalThis.exports = __old_exports;")
         
         // 清理临时变量
-        evaluate("delete globalThis.__old_module; delete globalThis.__old_exports;")
+        try evaluate("delete globalThis.__old_module; delete globalThis.__old_exports;")
     }
     
     /// 加载并注册 CommonJS 模块 (从 URL)
     public func loadCommonJSModule(name: String, from url: URL) throws {
         let code = try String(contentsOf: url, encoding: .utf8)
-        loadCommonJSModule(name: name, code: code)
+        try loadCommonJSModule(name: name, code: code)
     }
     
     /// 加载并注册 CommonJS 模块 (从 Bundle)
@@ -738,7 +744,7 @@ public final class QuickJSEngine: @unchecked Sendable {
         }
         
         let code = try String(contentsOf: url, encoding: .utf8)
-        loadCommonJSModule(name: name, code: code)
+        try loadCommonJSModule(name: name, code: code)
     }
 }
 

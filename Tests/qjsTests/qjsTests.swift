@@ -19,15 +19,15 @@ struct BasicEvaluationTests {
         let engine = QuickJSEngine()
         
         // Arithmetic
-        let result1 = engine.evaluate("1 + 2")
+        let result1 = try engine.evaluate("1 + 2")
         #expect(result1 as? Int == 3)
         
         // String concatenation
-        let result2 = engine.evaluate("'Hello' + ' ' + 'World'")
+        let result2 = try engine.evaluate("'Hello' + ' ' + 'World'")
         #expect(result2 as? String == "Hello World")
         
         // Boolean expressions
-        let result3 = engine.evaluate("true && !false")
+        let result3 = try engine.evaluate("true && !false")
         #expect(result3 as? Bool == true)
     }
     
@@ -35,11 +35,11 @@ struct BasicEvaluationTests {
     func evaluateVariableDeclarations() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("var x = 10")
-        engine.evaluate("let y = 20")
-        engine.evaluate("const z = 30")
+        try engine.evaluate("var x = 10")
+        try engine.evaluate("let y = 20")
+        try engine.evaluate("const z = 30")
         
-        let result = engine.evaluate("x + y + z")
+        let result = try engine.evaluate("x + y + z")
         #expect(result as? Int == 60)
     }
     
@@ -47,13 +47,13 @@ struct BasicEvaluationTests {
     func evaluateFunctions() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("""
+        try engine.evaluate("""
             function add(a, b) {
                 return a + b;
             }
         """)
         
-        let result = engine.evaluate("add(5, 7)")
+        let result = try engine.evaluate("add(5, 7)")
         #expect(result as? Int == 12)
     }
     
@@ -61,8 +61,8 @@ struct BasicEvaluationTests {
     func evaluateArrowFunctions() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("const multiply = (a, b) => a * b")
-        let result = engine.evaluate("multiply(6, 7)")
+        try engine.evaluate("const multiply = (a, b) => a * b")
+        let result = try engine.evaluate("multiply(6, 7)")
         #expect(result as? Int == 42)
     }
     
@@ -70,10 +70,10 @@ struct BasicEvaluationTests {
     func evaluateNullAndUndefined() async throws {
         let engine = QuickJSEngine()
         
-        let nullResult = engine.evaluate("null")
+        let nullResult = try engine.evaluate("null")
         #expect(nullResult == nil)
         
-        let undefinedResult = engine.evaluate("undefined")
+        let undefinedResult = try engine.evaluate("undefined")
         #expect(undefinedResult == nil)
     }
     
@@ -82,12 +82,12 @@ struct BasicEvaluationTests {
         let engine = QuickJSEngine()
         
         // Module mode evaluation
-        engine.evaluateModule("""
+        try engine.evaluateModule("""
             const moduleVar = 'module test';
             globalThis.moduleResult = moduleVar;
         """)
         
-        let result = engine.evaluate("globalThis.moduleResult")
+        let result = try engine.evaluate("globalThis.moduleResult")
         #expect(result as? String == "module test")
     }
 }
@@ -102,19 +102,19 @@ struct ValueConversionTests {
         let engine = QuickJSEngine()
         
         // Integer
-        let intResult = engine.evaluate("42")
+        let intResult = try engine.evaluate("42")
         #expect(intResult as? Int == 42)
         
         // Negative integer
-        let negResult = engine.evaluate("-100")
+        let negResult = try engine.evaluate("-100")
         #expect(negResult as? Int == -100)
         
         // Float (should remain as Double)
-        let floatResult = engine.evaluate("3.14159")
+        let floatResult = try engine.evaluate("3.14159")
         #expect((floatResult as? Double ?? 0) > 3.14 && (floatResult as? Double ?? 0) < 3.15)
         
         // Zero
-        let zeroResult = engine.evaluate("0")
+        let zeroResult = try engine.evaluate("0")
         #expect(zeroResult as? Int == 0)
     }
     
@@ -122,11 +122,11 @@ struct ValueConversionTests {
     func convertStrings() async throws {
         let engine = QuickJSEngine()
         
-        let result = engine.evaluate("'Hello, 世界!'")
+        let result = try engine.evaluate("'Hello, 世界!'")
         #expect(result as? String == "Hello, 世界!")
         
         // Empty string
-        let emptyResult = engine.evaluate("''")
+        let emptyResult = try engine.evaluate("''")
         #expect(emptyResult as? String == "")
     }
     
@@ -134,10 +134,10 @@ struct ValueConversionTests {
     func convertBooleans() async throws {
         let engine = QuickJSEngine()
         
-        let trueResult = engine.evaluate("true")
+        let trueResult = try engine.evaluate("true")
         #expect(trueResult as? Bool == true)
         
-        let falseResult = engine.evaluate("false")
+        let falseResult = try engine.evaluate("false")
         #expect(falseResult as? Bool == false)
     }
     
@@ -146,7 +146,7 @@ struct ValueConversionTests {
         let engine = QuickJSEngine()
         
         // Array of numbers
-        let arrayResult = engine.evaluate("[1, 2, 3, 4, 5]")
+        let arrayResult = try engine.evaluate("[1, 2, 3, 4, 5]")
         let array = arrayResult as? [Any]
         #expect(array != nil)
         #expect(array?.count == 5)
@@ -154,7 +154,7 @@ struct ValueConversionTests {
         #expect((array?[4] as? Int) == 5)
         
         // Mixed array
-        let mixedResult = engine.evaluate("['hello', 42, true]")
+        let mixedResult = try engine.evaluate("['hello', 42, true]")
         let mixed = mixedResult as? [Any]
         #expect(mixed != nil)
         #expect(mixed?.count == 3)
@@ -163,7 +163,7 @@ struct ValueConversionTests {
         #expect((mixed?[2] as? Bool) == true)
         
         // Empty array
-        let emptyResult = engine.evaluate("[]")
+        let emptyResult = try engine.evaluate("[]")
         let empty = emptyResult as? [Any]
         #expect(empty != nil)
         #expect(empty?.isEmpty == true)
@@ -173,7 +173,7 @@ struct ValueConversionTests {
     func convertObjects() async throws {
         let engine = QuickJSEngine()
         
-        let objResult = engine.evaluate("({ name: 'Alice', age: 30, active: true })")
+        let objResult = try engine.evaluate("({ name: 'Alice', age: 30, active: true })")
         let obj = objResult as? [String: Any]
         #expect(obj != nil)
         #expect((obj?["name"] as? String) == "Alice")
@@ -181,7 +181,7 @@ struct ValueConversionTests {
         #expect((obj?["active"] as? Bool) == true)
         
         // Nested object
-        let nestedResult = engine.evaluate("({ outer: { inner: 'value' } })")
+        let nestedResult = try engine.evaluate("({ outer: { inner: 'value' } })")
         let nested = nestedResult as? [String: Any]
         let outer = nested?["outer"] as? [String: Any]
         #expect((outer?["inner"] as? String) == "value")
@@ -202,7 +202,7 @@ struct FunctionInjectionTests {
             return "Hello, \(name)!"
         }
         
-        let result = engine.evaluate("greet('Swift')")
+        let result = try engine.evaluate("greet('Swift')")
         #expect(result as? String == "Hello, Swift!")
     }
     
@@ -215,7 +215,7 @@ struct FunctionInjectionTests {
             return nums.reduce(0, +)
         }
         
-        let result = engine.evaluate("sum(1, 2, 3, 4, 5)")
+        let result = try engine.evaluate("sum(1, 2, 3, 4, 5)")
         #expect(result as? Int == 15)
     }
     
@@ -227,7 +227,7 @@ struct FunctionInjectionTests {
             return nil
         }
         
-        let result = engine.evaluate("returnNull()")
+        let result = try engine.evaluate("returnNull()")
         #expect(result == nil)
     }
     
@@ -241,7 +241,7 @@ struct FunctionInjectionTests {
             return ["name": name, "age": age]
         }
         
-        let result = engine.evaluate("createPerson('Bob', 25)")
+        let result = try engine.evaluate("createPerson('Bob', 25)")
         let person = result as? [String: Any]
         #expect((person?["name"] as? String) == "Bob")
         #expect((person?["age"] as? Int) == 25)
@@ -255,7 +255,7 @@ struct FunctionInjectionTests {
             return [1, 2, 3, "four", true]
         }
         
-        let result = engine.evaluate("createArray()")
+        let result = try engine.evaluate("createArray()")
         let arr = result as? [Any]
         #expect(arr?.count == 5)
         #expect((arr?[3] as? String) == "four")
@@ -270,7 +270,7 @@ struct FunctionInjectionTests {
             return nums.reduce(0, +)
         }
         
-        let result = engine.evaluate("calculate.apply(null, [10, 20, 30])")
+        let result = try engine.evaluate("calculate.apply(null, [10, 20, 30])")
         #expect(result as? Int == 60)
     }
 }
@@ -284,7 +284,7 @@ struct FunctionCallingTests {
     func callJSFunction() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("""
+        try engine.evaluate("""
             function greet(name) {
                 return 'Hello, ' + name + '!';
             }
@@ -298,7 +298,7 @@ struct FunctionCallingTests {
     func callJSFunctionMultipleArgs() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("""
+        try engine.evaluate("""
             function add(a, b, c) {
                 return a + b + c;
             }
@@ -312,7 +312,7 @@ struct FunctionCallingTests {
     func callJSFunctionNoArgs() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("""
+        try engine.evaluate("""
             function getAnswer() {
                 return 42;
             }
@@ -340,7 +340,7 @@ struct AsyncFunctionTests {
     func callAsyncJSFunction() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("""
+        try engine.evaluate("""
             async function asyncAdd(a, b) {
                 return a + b;
             }
@@ -354,7 +354,7 @@ struct AsyncFunctionTests {
     func callPromiseReturningFunction() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("""
+        try engine.evaluate("""
             function delayedValue(value) {
                 return new Promise(function(resolve) {
                     resolve(value * 2);
@@ -370,7 +370,7 @@ struct AsyncFunctionTests {
     func callSyncFunctionViaCallAsync() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("""
+        try engine.evaluate("""
             function syncAdd(a, b) {
                 return a + b;
             }
@@ -384,7 +384,7 @@ struct AsyncFunctionTests {
     func callAsyncFunctionThrows() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("""
+        try engine.evaluate("""
             async function throwError() {
                 throw new Error('Test error');
             }
@@ -410,7 +410,7 @@ struct AsyncFunctionTests {
         }
         
         // Since injectAsyncFunction returns a Promise, we need to await it in JS
-        let result = engine.evaluate("""
+        let result = try engine.evaluate("""
             (async function() {
                 return await asyncFetch(123);
             })()
@@ -443,7 +443,7 @@ struct GlobalVariableTests {
     func getGlobalSetByJS() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("globalThis.jsVar = 'from JS'")
+        try engine.evaluate("globalThis.jsVar = 'from JS'")
         
         let result = engine.getGlobal("jsVar")
         #expect(result as? String == "from JS")
@@ -455,7 +455,7 @@ struct GlobalVariableTests {
         
         engine.setGlobal("multiplier", value: 10)
         
-        let result = engine.evaluate("5 * multiplier")
+        let result = try engine.evaluate("5 * multiplier")
         #expect(result as? Int == 50)
     }
     
@@ -475,10 +475,10 @@ struct GlobalVariableTests {
         
         engine.setGlobal("config", value: ["theme": "dark", "fontSize": 14])
         
-        let result = engine.evaluate("config.theme")
+        let result = try engine.evaluate("config.theme")
         #expect(result as? String == "dark")
         
-        let sizeResult = engine.evaluate("config.fontSize")
+        let sizeResult = try engine.evaluate("config.fontSize")
         #expect(sizeResult as? Int == 14)
     }
     
@@ -488,10 +488,10 @@ struct GlobalVariableTests {
         
         engine.setGlobal("items", value: [1, 2, 3])
         
-        let lengthResult = engine.evaluate("items.length")
+        let lengthResult = try engine.evaluate("items.length")
         #expect(lengthResult as? Int == 3)
         
-        let sumResult = engine.evaluate("items[0] + items[1] + items[2]")
+        let sumResult = try engine.evaluate("items[0] + items[1] + items[2]")
         #expect(sumResult as? Int == 6)
     }
 }
@@ -505,19 +505,19 @@ struct ConsoleTests {
     func consoleExists() async throws {
         let engine = QuickJSEngine()
         
-        let hasConsole = engine.evaluate("typeof console === 'object'")
+        let hasConsole = try engine.evaluate("typeof console === 'object'")
         #expect(hasConsole as? Bool == true)
         
-        let hasLog = engine.evaluate("typeof console.log === 'function'")
+        let hasLog = try engine.evaluate("typeof console.log === 'function'")
         #expect(hasLog as? Bool == true)
         
-        let hasError = engine.evaluate("typeof console.error === 'function'")
+        let hasError = try engine.evaluate("typeof console.error === 'function'")
         #expect(hasError as? Bool == true)
         
-        let hasWarn = engine.evaluate("typeof console.warn === 'function'")
+        let hasWarn = try engine.evaluate("typeof console.warn === 'function'")
         #expect(hasWarn as? Bool == true)
         
-        let hasInfo = engine.evaluate("typeof console.info === 'function'")
+        let hasInfo = try engine.evaluate("typeof console.info === 'function'")
         #expect(hasInfo as? Bool == true)
     }
     
@@ -526,13 +526,13 @@ struct ConsoleTests {
         let engine = QuickJSEngine()
         
         // These should not throw or cause errors
-        engine.evaluate("console.log('test')")
-        engine.evaluate("console.log(1, 2, 3)")
-        engine.evaluate("console.log({ key: 'value' })")
-        engine.evaluate("console.log([1, 2, 3])")
+        try engine.evaluate("console.log('test')")
+        try engine.evaluate("console.log(1, 2, 3)")
+        try engine.evaluate("console.log({ key: 'value' })")
+        try engine.evaluate("console.log([1, 2, 3])")
         
         // Verify engine is still functional
-        let result = engine.evaluate("1 + 1")
+        let result = try engine.evaluate("1 + 1")
         #expect(result as? Int == 2)
     }
 }
@@ -553,7 +553,7 @@ struct ModuleSystemTests {
             ]
         }
         
-        let result = engine.evaluate("require('math').PI")
+        let result = try engine.evaluate("require('math').PI")
         let pi = result as? Double ?? 0
         #expect(pi > 3.14 && pi < 3.15)
     }
@@ -563,7 +563,7 @@ struct ModuleSystemTests {
         let engine = QuickJSEngine()
         
         // This should log an error and return nil
-        let result = engine.evaluate("try { require('unknown'); } catch(e) { 'error'; }")
+        let result = try engine.evaluate("try { require('unknown'); } catch(e) { 'error'; }")
         #expect(result as? String == "error")
     }
     
@@ -571,7 +571,7 @@ struct ModuleSystemTests {
     func globalRequireExists() async throws {
         let engine = QuickJSEngine()
         
-        let result = engine.evaluate("typeof require === 'function'")
+        let result = try engine.evaluate("typeof require === 'function'")
         #expect(result as? Bool == true)
     }
 }
@@ -585,7 +585,7 @@ struct TimerTests {
     func setTimeoutExists() async throws {
         let engine = QuickJSEngine()
         
-        let result = engine.evaluate("typeof setTimeout === 'function'")
+        let result = try engine.evaluate("typeof setTimeout === 'function'")
         #expect(result as? Bool == true)
     }
     
@@ -593,7 +593,7 @@ struct TimerTests {
     func setIntervalExists() async throws {
         let engine = QuickJSEngine()
         
-        let result = engine.evaluate("typeof setInterval === 'function'")
+        let result = try engine.evaluate("typeof setInterval === 'function'")
         #expect(result as? Bool == true)
     }
     
@@ -601,7 +601,7 @@ struct TimerTests {
     func clearTimeoutExists() async throws {
         let engine = QuickJSEngine()
         
-        let result = engine.evaluate("typeof clearTimeout === 'function'")
+        let result = try engine.evaluate("typeof clearTimeout === 'function'")
         #expect(result as? Bool == true)
     }
     
@@ -609,7 +609,7 @@ struct TimerTests {
     func clearIntervalExists() async throws {
         let engine = QuickJSEngine()
         
-        let result = engine.evaluate("typeof clearInterval === 'function'")
+        let result = try engine.evaluate("typeof clearInterval === 'function'")
         #expect(result as? Bool == true)
     }
 }
@@ -619,20 +619,22 @@ struct TimerTests {
 @Suite("QuickJS Engine - Error Handling")
 struct ErrorHandlingTests {
     
-    @Test("Syntax error returns nil")
-    func syntaxErrorReturnsNil() async throws {
+    @Test("Syntax error throws")
+    func syntaxErrorThrows() async throws {
         let engine = QuickJSEngine()
         
-        let result = engine.evaluate("function ( broken syntax")
-        #expect(result == nil)
+        #expect(throws: QuickJSError.self) {
+            try engine.evaluate("function ( broken syntax")
+        }
     }
     
-    @Test("Runtime error returns nil")
-    func runtimeErrorReturnsNil() async throws {
+    @Test("Runtime error throws")
+    func runtimeErrorThrows() async throws {
         let engine = QuickJSEngine()
         
-        let result = engine.evaluate("undefinedVariable.property")
-        #expect(result == nil)
+        #expect(throws: QuickJSError.self) {
+            try engine.evaluate("undefinedVariable.property")
+        }
     }
     
     @Test("Engine remains functional after error")
@@ -640,10 +642,12 @@ struct ErrorHandlingTests {
         let engine = QuickJSEngine()
         
         // Cause an error
-        _ = engine.evaluate("throw new Error('test')")
+        #expect(throws: QuickJSError.self) {
+            try engine.evaluate("throw new Error('test')")
+        }
         
         // Engine should still work
-        let result = engine.evaluate("1 + 1")
+        let result = try engine.evaluate("1 + 1")
         #expect(result as? Int == 2)
     }
     
@@ -676,13 +680,13 @@ struct ComplexScenariosTests {
         // Swift → JS → Swift
         engine.setGlobal("input", value: ["a": 1, "b": 2])
         
-        engine.evaluate("""
+        try engine.evaluate("""
             function processData(data) {
                 return { sum: data.a + data.b, product: data.a * data.b };
             }
         """)
         
-        let result = engine.evaluate("processData(input)")
+        let result = try engine.evaluate("processData(input)")
         let output = result as? [String: Any]
         #expect((output?["sum"] as? Int) == 3)
         #expect((output?["product"] as? Int) == 2)
@@ -697,7 +701,7 @@ struct ComplexScenariosTests {
             return n * 2
         }
         
-        engine.evaluate("""
+        try engine.evaluate("""
             function jsTriple(n) {
                 return n * 3;
             }
@@ -707,7 +711,7 @@ struct ComplexScenariosTests {
             }
         """)
         
-        let result = engine.evaluate("combined(5)")
+        let result = try engine.evaluate("combined(5)")
         #expect(result as? Int == 30) // 5 * 2 * 3 = 30
     }
     
@@ -720,7 +724,7 @@ struct ComplexScenariosTests {
             return n * n
         }
         
-        let result = engine.evaluate("[1, 2, 3, 4].map(square)")
+        let result = try engine.evaluate("[1, 2, 3, 4].map(square)")
         let arr = result as? [Any]
         #expect(arr?.count == 4)
         #expect((arr?[0] as? Int) == 1)
@@ -733,7 +737,7 @@ struct ComplexScenariosTests {
     func closureStatePreservation() async throws {
         let engine = QuickJSEngine()
         
-        engine.evaluate("""
+        try engine.evaluate("""
             function createCounter() {
                 var count = 0;
                 return function() {
@@ -744,13 +748,13 @@ struct ComplexScenariosTests {
             var counter = createCounter();
         """)
         
-        let first = engine.evaluate("counter()")
+        let first = try engine.evaluate("counter()")
         #expect(first as? Int == 1)
         
-        let second = engine.evaluate("counter()")
+        let second = try engine.evaluate("counter()")
         #expect(second as? Int == 2)
         
-        let third = engine.evaluate("counter()")
+        let third = try engine.evaluate("counter()")
         #expect(third as? Int == 3)
     }
     
@@ -761,10 +765,10 @@ struct ComplexScenariosTests {
         let original: [String: Any] = ["name": "Test", "value": 42]
         engine.setGlobal("data", value: original)
         
-        let jsonStr = engine.evaluate("JSON.stringify(data)")
+        let jsonStr = try engine.evaluate("JSON.stringify(data)")
         #expect(jsonStr as? String != nil)
         
-        let parsed = engine.evaluate("JSON.parse(JSON.stringify(data))")
+        let parsed = try engine.evaluate("JSON.parse(JSON.stringify(data))")
         let result = parsed as? [String: Any]
         #expect((result?["name"] as? String) == "Test")
         #expect((result?["value"] as? Int) == 42)
@@ -778,8 +782,8 @@ struct ComplexScenariosTests {
         engine1.setGlobal("value", value: 100)
         engine2.setGlobal("value", value: 200)
         
-        let result1 = engine1.evaluate("value")
-        let result2 = engine2.evaluate("value")
+        let result1 = try engine1.evaluate("value")
+        let result2 = try engine2.evaluate("value")
         
         #expect(result1 as? Int == 100)
         #expect(result2 as? Int == 200)
@@ -847,18 +851,18 @@ struct DayjsTests {
         try engine.loadCommonJSModule(name: "dayjs", from: dayjsUrl)
         
         // Now we can use require('dayjs')
-        engine.evaluate("var dayjs = require('dayjs');")
+        try engine.evaluate("var dayjs = require('dayjs');")
         
         // Verify basic formatting
-        let formatResult = engine.evaluate("dayjs('2023-01-01').format('YYYY-MM-DD')")
+        let formatResult = try engine.evaluate("dayjs('2023-01-01').format('YYYY-MM-DD')")
         #expect(formatResult as? String == "2023-01-01")
         
         // Verify manipulation
-        let addResult = engine.evaluate("dayjs('2023-01-01').add(1, 'year').format('YYYY-MM-DD')")
+        let addResult = try engine.evaluate("dayjs('2023-01-01').add(1, 'year').format('YYYY-MM-DD')")
         #expect(addResult as? String == "2024-01-01")
         
         // Verify we can require it again
-        let requireResult = engine.evaluate("require('dayjs')('2023-01-01').year()")
+        let requireResult = try engine.evaluate("require('dayjs')('2023-01-01').year()")
         #expect(requireResult as? Int == 2023)
         print("✅")
     }
