@@ -10,7 +10,7 @@ let package = Package(
         // Products define the executables and libraries a package produces, making them visible to other packages.
         .library(
             name: "qjs",
-            targets: ["QuickJS", "qjs"]
+            targets: ["QuickJS", "qjs", "QuickJSModule"]
         ),
     ],
     targets: [
@@ -18,7 +18,14 @@ let package = Package(
         // Targets can depend on other targets in this package and products from dependencies.
         .target(
             name: "qjs",
-            dependencies: ["QuickJS"]
+            dependencies: ["QuickJS", "QuickJSModule"],
+        ),
+        .target(
+            name: "QuickJSModule",
+            dependencies: ["QuickJS"],
+            cSettings: [
+                .headerSearchPath(".")
+            ],
         ),
         .binaryTarget(name: "QuickJS", path: "../quickjs/QuickJS.xcframework"),
         .testTarget(
