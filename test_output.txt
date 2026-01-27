@@ -1,0 +1,119 @@
+Test Suite 'Selected tests' started at 2026-01-26 22:41:31.077.
+Test Suite 'qjsPackageTests.xctest' started at 2026-01-26 22:41:31.078.
+Test Suite 'UnknownFieldsIntegrationTests' started at 2026-01-26 22:41:31.078.
+Test Case '-[UnknownFieldsTests.UnknownFieldsIntegrationTests testDecodingWithUnknownFields]' started.
+Test Case '-[UnknownFieldsTests.UnknownFieldsIntegrationTests testDecodingWithUnknownFields]' passed (0.001 seconds).
+Test Case '-[UnknownFieldsTests.UnknownFieldsIntegrationTests testEncodingWithUnknownFields]' started.
+Test Case '-[UnknownFieldsTests.UnknownFieldsIntegrationTests testEncodingWithUnknownFields]' passed (0.000 seconds).
+Test Case '-[UnknownFieldsTests.UnknownFieldsIntegrationTests testLenientDecoding]' started.
+/Users/purkylin/Documents/ios/qjs/Tests/UnknownFieldsTests/UnknownFieldsIntegrationTests.swift:77: error: -[UnknownFieldsTests.UnknownFieldsIntegrationTests testLenientDecoding] : failed: caught error: "typeMismatch(Swift.String, Swift.DecodingError.Context(codingPath: [DynamicCodingKeys(stringValue: "id", intValue: nil)], debugDescription: "Expected to decode String but found number instead.", underlyingError: nil))"
+Test Case '-[UnknownFieldsTests.UnknownFieldsIntegrationTests testLenientDecoding]' failed (0.018 seconds).
+Test Suite 'UnknownFieldsIntegrationTests' failed at 2026-01-26 22:41:31.097.
+	 Executed 3 tests, with 1 failure (1 unexpected) in 0.019 (0.019) seconds
+Test Suite 'UnknownFieldsTests' started at 2026-01-26 22:41:31.097.
+Test Case '-[UnknownFieldsTests.UnknownFieldsTests testMacro]' started.
+Test Case '-[UnknownFieldsTests.UnknownFieldsTests testMacro]' passed (0.020 seconds).
+Test Case '-[UnknownFieldsTests.UnknownFieldsTests testMacroWithLenient]' started.
+/Users/purkylin/Documents/ios/qjs/Tests/UnknownFieldsTests/UnknownFieldsTests.swift:117: error: -[UnknownFieldsTests.UnknownFieldsTests testMacroWithLenient] : failed - Actual output (+) differed from expected output (-):
+ struct MyData {
+     @LenientDecodable
+     var id: String
+     @LenientDecodable
+     var score: String?
+ 
+     public var _unknownFields: [String: JSONValue] = [:]
+ 
+     public init(from decoder: Decoder) throws {
+         let container = try decoder.container(keyedBy: DynamicCodingKeys.self)
+ 
+         // Decode known properties
+–        self.id = try container.decodeLenient(forKey: DynamicCodingKeys(stringValue: "id")!)
+–        self.score = try container.decodeIfPresentLenient(forKey: DynamicCodingKeys(stringValue: "score")!)
++        self.id = try container.decode(String.self, forKey: DynamicCodingKeys(stringValue: "id")!)
++        self.score = try container.decodeIfPresent(String.self, forKey: DynamicCodingKeys(stringValue: "score")!)
+ 
+         // Decode unknown fields
+         var unknownFields: [String: JSONValue] = [:]
+         for key in container.allKeys {
+             let keyString = key.stringValue
+             let knownKeys: Set<String> = ["id", "score"]
+             if !knownKeys.contains(keyString) {
+                 if let value = try? container.decode(JSONValue.self, forKey: key) {
+                     unknownFields[keyString] = value
+                 }
+             }
+         }
+         self._unknownFields = unknownFields
+     }
+ 
+     public func encode(to encoder: Encoder) throws {
+         var container = encoder.container(keyedBy: DynamicCodingKeys.self)
+ 
+         // Encode known properties
+         try container.encode(self.id, forKey: DynamicCodingKeys(stringValue: "id")!)
+         try container.encode(self.score, forKey: DynamicCodingKeys(stringValue: "score")!)
+ 
+         // Encode unknown fields
+         for (key, value) in _unknownFields {
+             try container.encode(value, forKey: DynamicCodingKeys(stringValue: key)!)
+         }
+     }
+ }
+
+Actual expanded source:
+
+struct MyData {
+    @LenientDecodable
+    var id: String
+    @LenientDecodable
+    var score: String?
+
+    public var _unknownFields: [String: JSONValue] = [:]
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: DynamicCodingKeys.self)
+
+        // Decode known properties
+        self.id = try container.decode(String.self, forKey: DynamicCodingKeys(stringValue: "id")!)
+        self.score = try container.decodeIfPresent(String.self, forKey: DynamicCodingKeys(stringValue: "score")!)
+
+        // Decode unknown fields
+        var unknownFields: [String: JSONValue] = [:]
+        for key in container.allKeys {
+            let keyString = key.stringValue
+            let knownKeys: Set<String> = ["id", "score"]
+            if !knownKeys.contains(keyString) {
+                if let value = try? container.decode(JSONValue.self, forKey: key) {
+                    unknownFields[keyString] = value
+                }
+            }
+        }
+        self._unknownFields = unknownFields
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: DynamicCodingKeys.self)
+
+        // Encode known properties
+        try container.encode(self.id, forKey: DynamicCodingKeys(stringValue: "id")!)
+        try container.encode(self.score, forKey: DynamicCodingKeys(stringValue: "score")!)
+
+        // Encode unknown fields
+        for (key, value) in _unknownFields {
+            try container.encode(value, forKey: DynamicCodingKeys(stringValue: key)!)
+        }
+    }
+}
+Test Case '-[UnknownFieldsTests.UnknownFieldsTests testMacroWithLenient]' failed (0.021 seconds).
+Test Case '-[UnknownFieldsTests.UnknownFieldsTests testMacroWithOptional]' started.
+Test Case '-[UnknownFieldsTests.UnknownFieldsTests testMacroWithOptional]' passed (0.016 seconds).
+Test Suite 'UnknownFieldsTests' failed at 2026-01-26 22:41:31.155.
+	 Executed 3 tests, with 1 failure (0 unexpected) in 0.057 (0.057) seconds
+Test Suite 'qjsPackageTests.xctest' failed at 2026-01-26 22:41:31.155.
+	 Executed 6 tests, with 2 failures (1 unexpected) in 0.076 (0.077) seconds
+Test Suite 'Selected tests' failed at 2026-01-26 22:41:31.155.
+	 Executed 6 tests, with 2 failures (1 unexpected) in 0.076 (0.078) seconds
+◇ Test run started.
+↳ Testing Library Version: 1085
+↳ Target Platform: arm64e-apple-macos14.0
+✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.

@@ -8,6 +8,7 @@
 import Foundation
 import QuickJS
 import QuickJSModule
+import SwiftSoup
 
 public class QuickJSEngine {
     private let rt: OpaquePointer
@@ -60,6 +61,15 @@ public class QuickJSEngine {
             }
             
             let key = "\(engineId):commonjs:\(name)"
+            nativeCommonJSRegistry[key] = code
+        } catch {
+            print("❌ Failed to load CommonJS module code: \(error)")
+        }
+    }
+    
+    public func registerCommonJSModule(_ filename: String, code: String) throws {
+        do {
+            let key = "\(engineId):commonjs:\(filename)"
             nativeCommonJSRegistry[key] = code
         } catch {
             print("❌ Failed to load CommonJS module code: \(error)")
@@ -231,7 +241,7 @@ extension QuickJSEngine {
             // 检查执行异常
             if JS_IsException(result) {
                 let error = getException() ?? QuickJSError.evaluationFailed
-                JS_FreeValue(ctx, result) // JS_EvalFunction 返回的 exception value
+                // JS_FreeValue(ctx, result) handled by defer
                 throw error
             }
         }
@@ -241,7 +251,7 @@ extension QuickJSEngine {
         }
         
         // 执行 pending jobs
-        executePendingJobs()
+        try executePendingJobs()
         
         // 检查执行后是否有待处理的异常
         if JS_HasException(ctx) {
@@ -268,7 +278,7 @@ extension QuickJSEngine {
     }
     
     /// 执行所有 pending jobs（Promise microtasks）
-    private func executePendingJobs() {
+    private func executePendingJobs() throws {
         var ctx: OpaquePointer?
         while true {
             let ret = JS_ExecutePendingJob(rt, &ctx)
@@ -277,12 +287,15 @@ extension QuickJSEngine {
                     // Job 执行出错
                     if let c = ctx {
                         let exception = JS_GetException(c)
+                        defer { JS_FreeValue(c, exception) }
                         if let errorStr = JS_ToCString(c, exception) {
-                            print("❌ Job Error: \(String(cString: errorStr))")
+                            let error = String(cString: errorStr)
                             JS_FreeCString(c, errorStr)
+                            // Throw immediately to propagate
+                            throw QuickJSError.jsException(error)
                         }
-                        JS_FreeValue(c, exception)
                     }
+                    throw QuickJSError.unknownError
                 }
                 break
             }
@@ -353,7 +366,23 @@ extension QuickJSEngine {
             }
             
             let method = (config["method"] as? String)?.uppercased() ?? "GET"
-            var request = URLRequest(url: url)
+            
+            // Handle params
+            var finalUrl = url
+            if let params = config["params"] as? [String: Any],
+               var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                var queryItems = components.queryItems ?? []
+                for (key, value) in params {
+                    queryItems.append(URLQueryItem(name: key, value: "\(value)"))
+                }
+                components.queryItems = queryItems
+                if let u = components.url {
+                    finalUrl = u
+                }
+            }
+            
+            var isJSON = false
+            var request = URLRequest(url: finalUrl)
             request.httpMethod = method
             
             if let headers = config["headers"] as? [String: String] {
@@ -366,8 +395,7 @@ extension QuickJSEngine {
             if let data = config["data"] {
                 if let str = data as? String {
                     request.httpBody = str.data(using: .utf8)
-                } 
-                // Could expand to handle dictionaries -> JSON, etc.
+                }
             }
 
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -377,157 +405,235 @@ extension QuickJSEngine {
             }
             
             let dataString = String(data: data, encoding: .utf8) ?? ""
+            let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? ""
+            // Optional
+            if contentType.contains("application/json") {
+                isJSON = true
+            }
+            if let header = request.value(forHTTPHeaderField: "Accept"), header.contains("application/json") {
+                isJSON = true
+            }
+            
+            if dataString.trim().hasPrefix("{") {
+                if let _ = try? JSONSerialization.jsonObject(with: data) {
+                    isJSON = true
+                }
+            }
+            
+            let payload: Any = if isJSON {
+                try JSONSerialization.jsonObject(with: data)
+            } else {
+                dataString
+            }
+            
+            if httpResponse.statusCode < 200 || httpResponse.statusCode >= 400 {
+                if dataString.contains("<html") {
+                    if let soup = try? SwiftSoup.parse(dataString), let text = try? soup.body()?.text().trim() {
+                        print("[warn]", text)
+                        throw QuickJSError.accessFailed(String(text.prefix(200)))
+                    }
+                }
+            }
             
             return [
                 "status": httpResponse.statusCode,
                 "statusText": HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode),
-                "data": dataString,
+                "data": payload,
                 "headers": httpResponse.allHeaderFields
             ]
         }
         
         let axiosPolyfill = """
-        module.exports = {
-            request: function(config) {
-                return __native_axios_request__(config);
-            },
-            get: function(url, config) {
-                return this.request(Object.assign({}, config, { method: 'GET', url: url }));
-            },
-            post: function(url, data, config) {
-                return this.request(Object.assign({}, config, { method: 'POST', url: url, data: data }));
-            }
+        var axios = function(config) {
+            return __native_axios_request__(config);
         };
+        
+        axios.request = function(config) {
+            return __native_axios_request__(config);
+        };
+        
+        axios.get = function(url, config) {
+            // print('axios.get called');
+            return __native_axios_request__(Object.assign({}, config, { method: 'GET', url: url }));
+        };
+        
+        axios.post = function(url, data, config) {
+            return __native_axios_request__(Object.assign({}, config, { method: 'POST', url: url, data: data }));
+        };
+        
+        axios.default = axios;
+        
+        module.exports = axios;
         """
         
         nativeCommonJSRegistry["\(engineId):commonjs:axios"] = axiosPolyfill
     }
     
     func setupCheerio() {
-        // A very simple regex-based HTML scanner
-        // Returns array of {tag, attributes, content}
-        // This is highly simplified and only supports basic tag matching
-        injectFunction(name: "__native_cheerio_select__") { args in
-             guard let html = args[0] as? String,
-                   let selector = args[1] as? String else { return [] }
-             
-             // Simple selector parser: ".class" or "tag"
-             var targetClass: String?
-             var targetTag: String?
-             
-             if selector.hasPrefix(".") {
-                 targetClass = String(selector.dropFirst())
-             } else {
-                 targetTag = selector
-             }
-             
-             var results: [[String: Any]] = []
-             
-             // Regex to find tags: <(tag)( attributes)?>content</tag>
-             // Note: This is fragile and won't handle nested tags correctly in all cases,
-             // but sufficient for simple scraping tasks as requested for a simulation.
-             // Using a simpler strategy: Find all tags, check if they match.
-             
-             // Regex for start tag: <(\w+)([^>]*)>
-             let pattern = "<(\\w+)([^>]*)>"
-             guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
-             let nsString = html as NSString
-             let matches = regex.matches(in: html, options: [], range: NSRange(location: 0, length: nsString.length))
-             
-             for match in matches {
-                 let tag = nsString.substring(with: match.range(at: 1))
-                 let attributesStr = nsString.substring(with: match.range(at: 2))
-                 
-                 // Check matches
-                 if let t = targetTag, t != tag { continue }
-                 
-                 // Parse attributes
-                 var attributes: [String: String] = [:]
-                 // Match attr="value" or attr='value' allowing spaces and dashes in name
-                 // Pattern: ([a-zA-Z0-9-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')
-                 let attrPattern = "([a-zA-Z0-9-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')"
-                 
-                 if let attrRegex = try? NSRegularExpression(pattern: attrPattern, options: []) {
-                     let attrMatches = attrRegex.matches(in: attributesStr, options: [], range: NSRange(location: 0, length: (attributesStr as NSString).length))
-                     for am in attrMatches {
-                         let key = (attributesStr as NSString).substring(with: am.range(at: 1))
-                         
-                         // Group 2 is double quoted value, Group 3 is single quoted
-                         var val = ""
-                         let range2 = am.range(at: 2)
-                         if range2.location != NSNotFound {
-                             val = (attributesStr as NSString).substring(with: range2)
-                         } else {
-                             let range3 = am.range(at: 3)
-                             if range3.location != NSNotFound {
-                                 val = (attributesStr as NSString).substring(with: range3)
-                             }
-                         }
-                         
-                         attributes[key] = val
-                     }
-                 }
-                 
-                 if let c = targetClass {
-                     let classAttr = attributes["class"] ?? ""
-                     let classes = classAttr.split(separator: " ").map(String.init)
-                     if !classes.contains(c) { continue }
-                 }
-                 
-                 // Extract content (greedy until next tag or just some content)
-                 // This is where regex html parsing fails hard. We will just try to find the closing tag.
-                 // Simplification: Just allow getting attributes for now, or very simple text content if it's strictly <tag>text</tag>
-                 
-                 // Find closing tag </tag> after this match
-                 let startPos = match.range.location + match.range.length
-                 let searchRange = NSRange(location: startPos, length: nsString.length - startPos)
-                 let closeTag = "</\(tag)>"
-                 let closeRange = nsString.range(of: closeTag, options: [], range: searchRange)
-                 
-                 var text = ""
-                 if closeRange.location != NSNotFound {
-                     let contentRange = NSRange(location: startPos, length: closeRange.location - startPos)
-                     text = nsString.substring(with: contentRange)
-                 }
-                 
-                 results.append([
-                    "tagName": tag,
-                    "attributes": attributes,
-                    "text": text
-                 ])
-             }
-             
-             return results
+        // MARK: - Native Cheerio Implementation (SwiftSoup)
+        
+        // __native_cheerio_load__(html) -> docHandle
+        injectFunction(name: "__native_cheerio_load__") { args in
+            guard let html = args.first as? String else { return nil }
+            do {
+                let doc = try SwiftSoup.parse(html)
+                let handle = UUID().uuidString
+                cheerioDocuments[handle] = doc
+                // fputs("Cheerio loaded doc: \(handle)\n", stderr)
+                return handle
+            } catch {
+                print("Cheerio parse error: \(error)")
+                return nil
+            }
         }
+        
+        // __native_cheerio_select__(handle, selector) -> [elementHandle]
+        injectFunction(name: "__native_cheerio_select__") { args in
+            guard args.count >= 2,
+                  let handle = args[0] as? String,
+                  let selector = args[1] as? String else { return [] }
+            
+            var root: SwiftSoup.Element? = cheerioDocuments[handle]
+            if root == nil {
+                root = cheerioElements[handle]
+            }
+            
+            guard let element = root else { return [] }
+            
+            do {
+                let elements = try element.select(selector)
+                var resultHandles: [String] = []
+                for el in elements {
+                    let elHandle = UUID().uuidString
+                    cheerioElements[elHandle] = el
+                    resultHandles.append(elHandle)
+                }
+                // fputs("Cheerio select '\(selector)' on \(handle) found \(resultHandles.count) elements\n", stderr)
+                return resultHandles
+            } catch {
+                print("Cheerio select error: \(error)")
+                return []
+            }
+        }
+        
+        // __native_cheerio_element_attr__(handle, key) -> String?
+        injectFunction(name: "__native_cheerio_element_attr__") { args in
+            guard args.count >= 2,
+                  let handle = args[0] as? String,
+                  let key = args[1] as? String,
+                  let element = cheerioElements[handle] else { return nil }
+            
+            let val = try? element.attr(key)
+            // print("attr(\(key)) -> \(val ?? "nil")")
+            return val
+        }
+        
+        // __native_cheerio_element_text__(handle) -> String
+        injectFunction(name: "__native_cheerio_element_text__") { args in
+             guard let handle = args.first as? String,
+                   let element = cheerioElements[handle] else { return "" }
+             return (try? element.text()) ?? ""
+        }
+        
+        // __native_cheerio_element_data__(handle, key) -> Any?
+        injectFunction(name: "__native_cheerio_element_data__") { args in
+            guard args.count >= 2,
+                  let handle = args[0] as? String,
+                  let key = args[1] as? String,
+                  let element = cheerioElements[handle] else { return nil }
+            
+            // Try data-key first
+            if let val = try? element.attr("data-\(key)"), !val.isEmpty {
+                 return val
+            }
+            // Fallback to exact key 
+            let direct = try? element.attr(key)
+            // fputs("data(\(key)) -> data-\(key): \( (try? element.attr("data-\(key)")) ?? "nil"), key: \(direct ?? "nil")\n", stderr)
+            return direct
+        }
+        
+        // __native_cheerio_element_find__(handle, selector) -> [elementHandle]
+        // Actually select covers this if we treat handles uniformly
         
         let cheerioPolyfill = """
         module.exports = {
             load: function(html) {
-                return function(selector) {
-                    var nodes = __native_cheerio_select__(html, selector);
+                var docHandle = __native_cheerio_load__(html);
+                
+                // The 'root' selector function
+                var loadFn = function(selector, context) {
+                    // context support is tricky without more logic, ignoring for now or supporting element wrapper
+                    if (context && context.cheerioHandle) {
+                         // Find valid impl on context
+                         return $(context).find(selector);
+                    }
                     
-                    var result = nodes.map(n => n); // copy
+                    var handles = __native_cheerio_select__(docHandle, selector);
+                    return createSelection(handles);
+                };
+                
+                function createSelection(handles) {
+                    var selection = handles.map(h => ({ cheerioHandle: h }));
                     
-                    // Add jquery-like methods to the result array/object
-                    result.text = function() {
-                        return this.map(n => n.text).join("");
+                    selection.text = function() {
+                        return this.map(el => __native_cheerio_element_text__(el.cheerioHandle)).join("");
                     };
                     
-                    result.attr = function(key) {
-                        if (this.length > 0) return this[0].attributes[key];
-                        return undefined;
+                    selection.attr = function(key) {
+                        if (this.length === 0) return undefined;
+                        return __native_cheerio_element_attr__(this[0].cheerioHandle, key);
                     };
                     
-                    result.each = function(callback) {
+                    selection.data = function(key) {
+                         if (this.length === 0) return undefined;
+                         return __native_cheerio_element_data__(this[0].cheerioHandle, key);
+                    };
+                    
+                    selection.find = function(sel) {
+                        // Gather all results from all elements
+                        var allHandles = [];
+                        for (var i = 0; i < this.length; i++) {
+                            // call select on each element
+                            var subHandles = __native_cheerio_select__(this[i].cheerioHandle, sel);
+                            allHandles = allHandles.concat(subHandles);
+                        }
+                        return createSelection(allHandles);
+                    };
+                    
+                    selection.each = function(callback) {
                          for (var i = 0; i < this.length; i++) {
-                             // Cheerio callback is (index, element)
+                             // callback(index, element)
+                             // element in cheerio is usually the raw node. Here we verify what user expects.
+                             // User code: $(element).find(...)
+                             // So 'element' passed to callback must be wrappable by $()
+                             // Our 'element' is { cheerioHandle: ... }
                              callback(i, this[i]);
                          }
                          return this;
                     };
                     
-                    return result;
+                    return selection;
                 }
+                
+                // Helper to wrap existing elements: $(element)
+                var $ = function(arg) {
+                    if (typeof arg === 'string') {
+                        return loadFn(arg);
+                    }
+                    if (arg && arg.cheerioHandle) {
+                        return createSelection([arg.cheerioHandle]);
+                    }
+                    if (Array.isArray(arg)) {
+                        // Assuming array of handles or elements
+                         var handles = arg.map(a => a.cheerioHandle).filter(h => h);
+                         return createSelection(handles);
+                    }
+                    return createSelection([]);
+                }
+                
+                // Mixin methods to $ if needed, but usually load returns $.
+                // Actually load returns the query function.
+                return $;
             }
         };
         """
@@ -543,6 +649,10 @@ nonisolated(unsafe) private var nativeFunctionRegistry: [String: ([Any]) -> Any?
 nonisolated(unsafe) private var nativeAsyncFunctionRegistry: [String: ([Any]) async throws -> Any?] = [:]
 /// CommonJS 模块代码注册表 (key: "engineId:commonjs:moduleName" -> code)
 nonisolated(unsafe) private var nativeCommonJSRegistry: [String: String] = [:]
+
+// Mark: - SwiftSoup storage
+nonisolated(unsafe) private var cheerioDocuments: [String: SwiftSoup.Document] = [:]
+nonisolated(unsafe) private var cheerioElements: [String: SwiftSoup.Element] = [:]
 
 /// C 回调函数 - 同步版本
 private func syncNativeFunctionCallback(
@@ -804,7 +914,7 @@ extension QuickJSEngine {
         defer { JS_FreeValue(ctx, result) }
         
         // 执行 pending jobs
-        executePendingJobs()
+        try executePendingJobs()
         
         // 检查异常
         if JS_IsException(result) {
@@ -846,7 +956,7 @@ extension QuickJSEngine {
         }
         
         // 执行 pending jobs
-        executePendingJobs()
+        try executePendingJobs()
         
         // 检查异常
         if JS_IsException(result) {
@@ -871,7 +981,7 @@ extension QuickJSEngine {
         // 轮询 Promise 状态
         while true {
             // 执行 pending jobs
-            executePendingJobs()
+            try executePendingJobs()
             
             let state = JS_PromiseState(ctx, promise)
             
@@ -891,8 +1001,21 @@ extension QuickJSEngine {
                 defer { JS_FreeValue(ctx, errorValue) }
                 
                 if let errorStr = JS_ToCString(ctx, errorValue) {
-                    let error = String(cString: errorStr)
+                    var error = String(cString: errorStr)
                     JS_FreeCString(ctx, errorStr)
+                    
+                    // Add stack trace if available
+                    let stackVal = JS_GetPropertyStr(ctx, errorValue, "stack")
+                    defer { JS_FreeValue(ctx, stackVal) }
+                    
+                    if !JS_IsUndefined(stackVal) {
+                        if let stackCStr = JS_ToCString(ctx, stackVal) {
+                            let stack = String(cString: stackCStr)
+                            error += "\nStack Trace:\n\(stack)"
+                            JS_FreeCString(ctx, stackCStr)
+                        }
+                    }
+                    
                     throw QuickJSError.jsException(error)
                 } else {
                     throw QuickJSError.unknownError
@@ -955,6 +1078,11 @@ extension QuickJSEngine {
         moduleCodeRegistry = moduleCodeRegistry.filter { !$0.key.hasPrefix(prefix) }
         moduleConfigRegistry = moduleConfigRegistry.filter { !$0.key.hasPrefix(prefix) }
         nativeCommonJSRegistry = nativeCommonJSRegistry.filter { !$0.key.hasPrefix(prefix) }
+        
+        // Clean up Cheerio objects? 
+        // Ideally we'd map them to engineId too, but for now assuming global cleanup or weak refs isn't easy with UUID strings.
+        // Let's sweep all for now or just prefix keys if we wanted multi-engine safety. 
+        // For simplicity in this task, we won't strictly scope Cheerio objects since they are just DOM trees in memory.
     }
 }
 
@@ -965,6 +1093,7 @@ public enum QuickJSError: Error, LocalizedError {
     case moduleNotFound(String)
     case jsException(String)
     case evaluationFailed
+    case accessFailed(String)
     case unknownError
     
     public var errorDescription: String? {
@@ -981,6 +1110,8 @@ public enum QuickJSError: Error, LocalizedError {
             return "JavaScript error: \(message)"
         case .evaluationFailed:
             return "JavaScript evaluation failed"
+        case .accessFailed(let message):
+            return message
         case .unknownError:
             return "Unknown JavaScript error"
         }

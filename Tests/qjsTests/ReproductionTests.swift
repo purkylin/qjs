@@ -147,5 +147,163 @@ struct ReproductionTests {
         
         #expect(found == true)
     }
+
+    @Test("Verify Cheerio SwiftSoup Integration")
+    func verifyCheerioSwiftSoupIntegration() throws {
+        let engine = QuickJSEngine()
+        
+        let js = """
+        const cheerio = require('cheerio');
+        const html = `
+            <div class="bw-search__result">
+                <div class="bw-player" data-sound-id="123" data-title="Song 1" data-waveform="wave1.png" data-mp3="song1.mp3"></div>
+                <div class="col-12 col-lg-12 middle">
+                    <a href="#">Artist 1</a>
+                </div>
+            </div>
+            <div class="bw-search__result">
+                <div class="bw-player" data-sound-id="456" data-title="Song 2" data-waveform="wave2.png" data-mp3="song2.mp3"></div>
+                <div class="col-12 col-lg-12 middle">
+                    <a href="#">Artist 2</a>
+                </div>
+            </div>
+        `;
+        
+        const $ = cheerio.load(html);
+        const searchResults = [];
+        const resultElements = $('.bw-search__result');
+        
+        resultElements.each((index, element) => {
+            const playerElement = $(element).find('.bw-player');
+            const id = playerElement.data('sound-id');
+            const title = playerElement.data('title');
+            const artist = $(element).find('.col-12.middle a').text(); // Modified selector slightly to match strictness
+            const artwork = playerElement.data('waveform');
+            const url = playerElement.data('mp3');
+            
+            searchResults.push({
+                id, title, artist, artwork, url
+            });
+        });
+        
+        module.exports = { results: searchResults };
+        """
+        
+        guard let exports = try engine.evaluateCommonJS(js) as? [String: Any],
+              let results = exports["results"] as? [[String: Any]] else {
+            throw QuickJSError.evaluationFailed
+        }
+        
+        #expect(results.count == 2)
+        #expect(results[0]["id"] as? String == "123")
+        #expect(results[0]["title"] as? String == "Song 1")
+        #expect(results[0]["artist"] as? String == "Artist 1")
+        
+        #expect(results[1]["id"] as? String == "456")
+    }
+
+    @Test("Verify Axios JSON auto-parsing")
+    func verifyAxiosJSONParsing() async throws {
+        let engine = QuickJSEngine()
+        
+        // httpbin.org/json returns application/json
+        let js = """
+        const axios = require('axios');
+        module.exports = {
+            run: async function() {
+                const res = await axios.get('https://httpbin.org/json');
+                return res.data;
+            }
+        };
+        """
+        
+        try engine.evaluate(js)
+        
+        let result = try await engine.asyncCall("module.exports.run")
+        
+        // This assertion verifies that 'result' is a Dictionary (parsed JSON), not a String.
+        // It will fail if implementation is not updated.
+        let json = try #require(result as? [String: Any])
+        
+        // httpbin.org/json structure: { "slideshow": { ... } }
+    }
+
+    @Test("Verify Axios query parameters")
+    func verifyAxiosQueryParams() async throws {
+        let engine = QuickJSEngine()
+        
+        // httpbin.org/get returns args (query params) in JSON
+        let js = """
+        const axios = require('axios');
+        module.exports = {
+            run: async function() {
+                const res = await axios.get('https://httpbin.org/get', {
+                    params: {
+                        foo: 'bar',
+                        baz: 123
+                    }
+                });
+                return res.data.args;
+            }
+        };
+        """
+        
+        try engine.evaluate(js)
+        
+        let result = try await engine.asyncCall("module.exports.run")
+        
+        let args = try #require(result as? [String: Any])
+        
+        #expect(args["foo"] as? String == "bar")
+    }
+
+    @Test("Verify Axios Default Alias")
+    func verifyAxiosDefaultAlias() async throws {
+        let engine = QuickJSEngine()
+        
+        let js = """
+        const axios = require('axios');
+        module.exports = {
+            run: async function() {
+                // Should work same as axios.get if .default is aliased
+                const res = await axios.default.get('https://httpbin.org/get');
+                return res.status;
+            }
+        };
+        """
+        
+        try engine.evaluate(js)
+        
+        let result = try await engine.asyncCall("module.exports.run")
+    }
+
+    @Test("Verify Callable Axios Instance")
+    func verifyCallableAxios() async throws {
+        let engine = QuickJSEngine()
+        
+        // Simulating the user's specific syntax: (await (0, axios_1.default)(config)).data.data;
+        // Simplified to: (0, axios.default)(config)
+        let js = """
+        const axios = require('axios');
+        module.exports = {
+            run: async function() {
+                // (0, fn)(...) pattern
+                const res = await (0, axios.default)({
+                    url: 'https://httpbin.org/get',
+                    method: 'GET'
+                });
+                return res.status;
+            }
+        };
+        """
+        
+        try engine.evaluate(js)
+        
+        let result = try await engine.asyncCall("module.exports.run")
+        #expect(result as? Int == 200)
+    }
 }
+
+
+
 
