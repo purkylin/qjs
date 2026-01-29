@@ -37,7 +37,7 @@ public class QuickJSEngine {
         setupConsole()
         setupCommonJSPolyfill()
         setupAxios()
-        setupCheerio()
+//        setupCheerio()
     }
     
     // MARK: - CommonJS Support
@@ -555,6 +555,86 @@ extension QuickJSEngine {
         // __native_cheerio_element_find__(handle, selector) -> [elementHandle]
         // Actually select covers this if we treat handles uniformly
         
+        // __native_cheerio_element_parent__(handle) -> String?
+        injectFunction(name: "__native_cheerio_element_parent__") { args in
+            guard let handle = args.first as? String,
+                  let element = cheerioElements[handle] else { return nil }
+            
+            if let parent = element.parent() {
+                let pHandle = UUID().uuidString
+                cheerioElements[pHandle] = parent
+                return pHandle
+            }
+            return nil
+        }
+        
+        // __native_cheerio_element_children__(handle) -> [String]
+        injectFunction(name: "__native_cheerio_element_children__") { args in
+            guard let handle = args.first as? String,
+                  let element = cheerioElements[handle] else { return [] }
+            
+            let children = element.children()
+            var handles: [String] = []
+            for child in children {
+                let cHandle = UUID().uuidString
+                cheerioElements[cHandle] = child
+                handles.append(cHandle)
+            }
+            return handles
+        }
+        
+        // __native_cheerio_element_next__(handle) -> String?
+        injectFunction(name: "__native_cheerio_element_next__") { args in
+            guard let handle = args.first as? String,
+                  let element = cheerioElements[handle] else { return nil }
+            
+            if let next = try? element.nextElementSibling() {
+                let nHandle = UUID().uuidString
+                cheerioElements[nHandle] = next
+                return nHandle
+            }
+            return nil
+        }
+        
+        // __native_cheerio_element_prev__(handle) -> String?
+        injectFunction(name: "__native_cheerio_element_prev__") { args in
+            guard let handle = args.first as? String,
+                  let element = cheerioElements[handle] else { return nil }
+            
+            if let prev = try? element.previousElementSibling() {
+                let pHandle = UUID().uuidString
+                cheerioElements[pHandle] = prev
+                return pHandle
+            }
+            return nil
+        }
+        
+        // __native_cheerio_element_siblings__(handle) -> [String]
+        injectFunction(name: "__native_cheerio_element_siblings__") { args in
+            guard let handle = args.first as? String,
+                  let element = cheerioElements[handle] else { return [] }
+            
+            if let siblings = try? element.siblingElements() {
+                var handles: [String] = []
+                for sib in siblings {
+                    let sHandle = UUID().uuidString
+                    cheerioElements[sHandle] = sib
+                    handles.append(sHandle)
+                }
+                return handles
+            }
+            return []
+        }
+
+        // __native_cheerio_element_tagName__(handle) -> String
+        injectFunction(name: "__native_cheerio_element_tagName__") { args in
+             guard let handle = args.first as? String,
+                   let element = cheerioElements[handle] else { return "" }
+             return element.tagName()
+        }
+
+
+        
         let cheerioPolyfill = """
         module.exports = {
             load: function(html) {
@@ -562,9 +642,8 @@ extension QuickJSEngine {
                 
                 // The 'root' selector function
                 var loadFn = function(selector, context) {
-                    // context support is tricky without more logic, ignoring for now or supporting element wrapper
+                    // context support
                     if (context && context.cheerioHandle) {
-                         // Find valid impl on context
                          return $(context).find(selector);
                     }
                     
@@ -573,8 +652,111 @@ extension QuickJSEngine {
                 };
                 
                 function createSelection(handles) {
-                    var selection = handles.map(h => ({ cheerioHandle: h }));
+                    // deduplicate handles if needed? For now just wrap.
+                    // Real cheerio allows array-like access
+                    var selection = handles.map(h => {
+                         var obj = { cheerioHandle: h };
+                         // Add implicit properties
+                         Object.defineProperty(obj, 'tagName', {
+                             get: function() { 
+                                 return __native_cheerio_element_tagName__(this.cheerioHandle);
+                             },
+                             enumerable: true
+                         });
+                         // type/nodeType?
+                         return obj;
+                    });
                     
+                    // Array-like properties
+                    selection.length = handles.length;
+                    
+                    // --- Traversal ---
+                    
+                    selection.find = function(sel) {
+                        var allHandles = [];
+                        for (var i = 0; i < this.length; i++) {
+                            var subHandles = __native_cheerio_select__(this[i].cheerioHandle, sel);
+                            allHandles = allHandles.concat(subHandles);
+                        }
+                        return createSelection(allHandles);
+                    };
+                    
+                    selection.parent = function() {
+                        var newHandles = [];
+                        var seen = {};
+                        for (var i = 0; i < this.length; i++) {
+                            var h = __native_cheerio_element_parent__(this[i].cheerioHandle);
+                            if (h && !seen[h]) {
+                                seen[h] = true;
+                                newHandles.push(h);
+                            }
+                        }
+                        return createSelection(newHandles);
+                    };
+                    
+                    selection.children = function() {
+                        var allHandles = [];
+                        for (var i = 0; i < this.length; i++) {
+                            var kids = __native_cheerio_element_children__(this[i].cheerioHandle);
+                            allHandles = allHandles.concat(kids);
+                        }
+                        return createSelection(allHandles);
+                    };
+                    
+                    selection.next = function() {
+                        var newHandles = [];
+                        for (var i = 0; i < this.length; i++) {
+                            var h = __native_cheerio_element_next__(this[i].cheerioHandle);
+                            if (h) newHandles.push(h);
+                        }
+                        return createSelection(newHandles);
+                    };
+                    
+                    selection.prev = function() {
+                        var newHandles = [];
+                        for (var i = 0; i < this.length; i++) {
+                            var h = __native_cheerio_element_prev__(this[i].cheerioHandle);
+                            if (h) newHandles.push(h);
+                        }
+                        return createSelection(newHandles);
+                    };
+                    
+                    selection.siblings = function() {
+                        var allHandles = [];
+                        for (var i = 0; i < this.length; i++) {
+                            var sibs = __native_cheerio_element_siblings__(this[i].cheerioHandle);
+                            allHandles = allHandles.concat(sibs);
+                        }
+                        return createSelection(allHandles);
+                    };
+                    
+                    selection.first = function() {
+                         return this.eq(0);
+                    };
+                    
+                    selection.last = function() {
+                         return this.eq(this.length - 1);
+                    };
+                    
+                    selection.eq = function(index) {
+                         if (index >= 0 && index < this.length) {
+                             return createSelection([handles[index]]);
+                         }
+                         return createSelection([]);
+                    };
+
+                    selection.get = function(index) {
+                         if (index === undefined) {
+                             return handles; // logic divergence from real cheerio which returns nodes
+                         }
+                         if (index >= 0 && index < this.length) {
+                             return this[index];
+                         }
+                         return undefined;
+                    };
+                    
+                    // --- Manipulation / Access ---
+
                     selection.text = function() {
                         return this.map(el => __native_cheerio_element_text__(el.cheerioHandle)).join("");
                     };
@@ -589,33 +771,27 @@ extension QuickJSEngine {
                          return __native_cheerio_element_data__(this[0].cheerioHandle, key);
                     };
                     
-                    selection.find = function(sel) {
-                        // Gather all results from all elements
-                        var allHandles = [];
-                        for (var i = 0; i < this.length; i++) {
-                            // call select on each element
-                            var subHandles = __native_cheerio_select__(this[i].cheerioHandle, sel);
-                            allHandles = allHandles.concat(subHandles);
-                        }
-                        return createSelection(allHandles);
-                    };
-                    
+                    // --- Util ---
+
                     selection.each = function(callback) {
                          for (var i = 0; i < this.length; i++) {
                              // callback(index, element)
-                             // element in cheerio is usually the raw node. Here we verify what user expects.
-                             // User code: $(element).find(...)
-                             // So 'element' passed to callback must be wrappable by $()
-                             // Our 'element' is { cheerioHandle: ... }
-                             callback(i, this[i]);
+                             callback(i, this[i]); 
                          }
                          return this;
+                    };
+                    
+                    selection.map = function(callback) {
+                        var results = [];
+                        for (var i = 0; i < this.length; i++) {
+                            results.push(callback(this[i], i));
+                        }
+                        return results;
                     };
                     
                     return selection;
                 }
                 
-                // Helper to wrap existing elements: $(element)
                 var $ = function(arg) {
                     if (typeof arg === 'string') {
                         return loadFn(arg);
@@ -624,15 +800,12 @@ extension QuickJSEngine {
                         return createSelection([arg.cheerioHandle]);
                     }
                     if (Array.isArray(arg)) {
-                        // Assuming array of handles or elements
                          var handles = arg.map(a => a.cheerioHandle).filter(h => h);
                          return createSelection(handles);
                     }
                     return createSelection([]);
                 }
                 
-                // Mixin methods to $ if needed, but usually load returns $.
-                // Actually load returns the query function.
                 return $;
             }
         };
