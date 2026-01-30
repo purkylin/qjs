@@ -36,7 +36,8 @@ let package = Package(
                 .headerSearchPath(".")
             ],
         ),
-        .binaryTarget(name: "QuickJS", path: "../quickjs/QuickJS.xcframework"),
+        .binaryTarget(name: "QuickJS", url: "https://cdn.9228.eu/QuickJS-0.11.0.xcframework.zip", checksum: "053fcbe3d46141d9abcdc5f8e6e1554c2a0287d9bdb78312386b50fc46c31d3e"),
+        // .binaryTarget(name: "QuickJS", path: "../quickjs/QuickJS.xcframework"),
         .testTarget(
             name: "qjsTests",
             dependencies: ["qjs"],
