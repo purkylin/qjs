@@ -6,7 +6,7 @@
 //
 
 #import <Foundation/Foundation.h>
-#import "QuickJS.h"
+#import "quickjs.h"
 
 NS_ASSUME_NONNULL_BEGIN
 

@@ -67,13 +67,9 @@ public class QuickJSEngine {
         }
     }
     
-    public func registerCommonJSModule(_ filename: String, code: String) throws {
-        do {
-            let key = "\(engineId):commonjs:\(filename)"
-            nativeCommonJSRegistry[key] = code
-        } catch {
-            print("❌ Failed to load CommonJS module code: \(error)")
-        }
+    public func registerCommonJSModule(_ filename: String, code: String) {
+        let key = "\(engineId):commonjs:\(filename)"
+        nativeCommonJSRegistry[key] = code
     }
     
     private func setupCommonJSPolyfill() {
@@ -614,16 +610,14 @@ extension QuickJSEngine {
             guard let handle = args.first as? String,
                   let element = cheerioElements[handle] else { return [] }
             
-            if let siblings = try? element.siblingElements() {
-                var handles: [String] = []
-                for sib in siblings {
-                    let sHandle = UUID().uuidString
-                    cheerioElements[sHandle] = sib
-                    handles.append(sHandle)
-                }
-                return handles
+            let siblings = element.siblingElements()
+            var handles: [String] = []
+            for sib in siblings {
+                let sHandle = UUID().uuidString
+                cheerioElements[sHandle] = sib
+                handles.append(sHandle)
             }
-            return []
+            return handles
         }
 
         // __native_cheerio_element_tagName__(handle) -> String
