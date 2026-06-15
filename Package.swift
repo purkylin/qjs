@@ -19,7 +19,6 @@ let package = Package(
         ),
     ],
     dependencies: [
-        .package(url: "https://github.com/scinfu/SwiftSoup", from: "2.11.2"),
         .package(url: "https://github.com/swiftlang/swift-syntax.git", from: "600.0.1"),
     ],
     targets: [
@@ -27,7 +26,7 @@ let package = Package(
         // Targets can depend on other targets in this package and products from dependencies.
         .target(
             name: "qjs",
-            dependencies: ["QuickJS", "QuickJSModule", .product(name: "SwiftSoup", package: "SwiftSoup")],
+            dependencies: ["QuickJS", "QuickJSModule"],
         ),
         .target(
             name: "QuickJSModule",
@@ -40,10 +39,7 @@ let package = Package(
         // .binaryTarget(name: "QuickJS", path: "../quickjs/QuickJS.xcframework"),
         .testTarget(
             name: "qjsTests",
-            dependencies: ["qjs"],
-            resources: [
-                .copy("dayjs.js")
-            ]
+            dependencies: ["qjs"]
         ),
         .target(
             name: "UnknownFields",

@@ -8,11 +8,36 @@
 import Foundation
 import QuickJS
 import QuickJSModule
-import SwiftSoup
+
+public enum JSRoot: Equatable {
+    case global
+    case module(String)
+}
+
+public struct JSPath: ExpressibleByArrayLiteral, ExpressibleByStringLiteral, Equatable {
+    public let segments: [String]
+    
+    public init(arrayLiteral elements: String...) {
+        self.segments = elements
+    }
+    
+    public init(stringLiteral value: String) {
+        self.init(value)
+    }
+    
+    public init(_ dottedPath: String) {
+        self.segments = dottedPath.split(separator: ".").map(String.init)
+    }
+    
+    public init(_ segments: [String]) {
+        self.segments = segments
+    }
+}
 
 public class QuickJSEngine {
     private let rt: OpaquePointer
     private let ctx: OpaquePointer
+    private var moduleNamespaces: [String: JSValue] = [:]
 
     public init() {
         self.rt = JS_NewRuntime()
@@ -23,6 +48,8 @@ public class QuickJSEngine {
     }
     
     deinit {
+        releaseLoadedModules()
+        
         // 清理全局注册表中该引擎的条目
         cleanupRegisteredFunctions()
         
@@ -35,80 +62,6 @@ public class QuickJSEngine {
     
     private func setupPolyfills() {
         setupConsole()
-        setupCommonJSPolyfill()
-        setupAxios()
-//        setupCheerio()
-    }
-    
-    // MARK: - CommonJS Support
-    
-    /// 注册 CommonJS 模块 (例如 CDN 离线文件)
-    /// - Parameters:
-    ///   - filename: Bundle 中的文件名 (例如 "dayjs.min.js")
-    ///   - bundle: 所在的 Bundle，默认为 main
-    public func registerCommonJSModule(_ filename: String, in bundle: Bundle = .main) throws {
-        guard let url = bundle.url(forResource: filename, withExtension: nil, subdirectory: "js") else {
-            throw QuickJSError.moduleNotFound(filename)
-        }
-        
-        do {
-            let code = try String(contentsOf: url, encoding: .utf8)
-            
-            // 推导模块名: "dayjs.min.js" -> "dayjs"
-            var name = url.deletingPathExtension().lastPathComponent
-            if name.hasSuffix(".min") {
-                name = String(name.dropLast(4))
-            }
-            
-            let key = "\(engineId):commonjs:\(name)"
-            nativeCommonJSRegistry[key] = code
-        } catch {
-            print("❌ Failed to load CommonJS module code: \(error)")
-        }
-    }
-    
-    public func registerCommonJSModule(_ filename: String, code: String) {
-        let key = "\(engineId):commonjs:\(filename)"
-        nativeCommonJSRegistry[key] = code
-    }
-    
-    private func setupCommonJSPolyfill() {
-        // 注入加载函数
-        injectFunction(name: "__native_load_commonjs_source__") { [weak self] args in
-            guard let self = self, let name = args.first as? String else { return nil }
-            let key = "\(self.engineId):commonjs:\(name)"
-            return nativeCommonJSRegistry[key]
-        }
-        
-        // Polyfill require and global module
-        _ = try? evaluate("""
-            (function() {
-                // Ensure global module and exports exist for scripts running in global scope
-                if (typeof globalThis.module === 'undefined') {
-                    globalThis.module = { exports: {} };
-                    globalThis.exports = globalThis.module.exports;
-                }
-            
-                var modules = {};
-                globalThis.require = function(id) {
-                    if (modules[id]) return modules[id].exports;
-                    
-                    var code = __native_load_commonjs_source__(id);
-                    if (!code) throw new Error("Module '" + id + "' not found");
-                    
-                    var module = { exports: {} };
-                    modules[id] = module;
-                    
-                    var wrapper = "(function(exports, require, module) {\\n" + code + "\\n})";
-                    wrapper += "\\n//# sourceURL=" + id + ".js";
-                    
-                    var factory = eval(wrapper);
-                    factory(module.exports, globalThis.require, module);
-                    
-                    return module.exports;
-                };
-            })();
-        """)
     }
     
     // MARK: - Module Loading
@@ -127,7 +80,19 @@ public class QuickJSEngine {
     public func registerModule(name: String, code: String) {
         let key = "\(engineId):module:\(name)"
         moduleCodeRegistry[key] = code
+        unloadModule(name)
         setupModuleLoader()
+    }
+
+    /// Sets a host-side module resolver for imports that cannot be found in the
+    /// registered modules, file system base path, or app bundle.
+    ///
+    /// The resolver is called synchronously by QuickJS while a module is being
+    /// compiled, so callers should load scripts from a local cache or run module
+    /// loading away from the main actor when network access is involved.
+    public func setModuleResolver(_ resolver: ((String) -> String?)?) {
+        let key = "\(engineId):resolver"
+        moduleResolverRegistry[key] = resolver
     }
     
     /// 配置模块加载器
@@ -142,6 +107,39 @@ public class QuickJSEngine {
 nonisolated(unsafe) private var moduleCodeRegistry: [String: String] = [:]
 /// 全局模块配置注册表 (key: "engineId:basePath" -> path)
 nonisolated(unsafe) private var moduleConfigRegistry: [String: String] = [:]
+/// 全局模块解析器注册表 (key: "engineId:resolver" -> source resolver)
+nonisolated(unsafe) private var moduleResolverRegistry: [String: ((String) -> String?)?] = [:]
+
+private func resolveModuleSource(engineId: String, moduleName: String) -> String? {
+    let moduleKey = "\(engineId):module:\(moduleName)"
+    if let registeredCode = moduleCodeRegistry[moduleKey] {
+        return registeredCode
+    }
+    
+    if let basePath = moduleConfigRegistry["\(engineId):basePath"] {
+        let baseURL = URL(fileURLWithPath: basePath)
+        let extensions = ["", ".js", ".mjs"]
+        for ext in extensions {
+            let fileURL = baseURL.appendingPathComponent(moduleName + ext)
+            if let fileCode = try? String(contentsOf: fileURL, encoding: .utf8) {
+                return fileCode
+            }
+        }
+    }
+    
+    if let url = Bundle.main.url(forResource: moduleName, withExtension: nil) ??
+        Bundle.main.url(forResource: moduleName, withExtension: "js") {
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    if let resolver = moduleResolverRegistry["\(engineId):resolver"] ?? nil,
+       let resolvedCode = resolver(moduleName) {
+        moduleCodeRegistry[moduleKey] = resolvedCode
+        return resolvedCode
+    }
+    
+    return nil
+}
 
 /// ES 模块加载器回调
 private func esModuleLoader(
@@ -156,37 +154,11 @@ private func esModuleLoader(
     
     // 使用 ctx 指针地址作为 engineId
     let engineId = "\(UInt(bitPattern: ctx))"
-    
-    var code: String?
-    
-    // 1. 首先检查已注册的模块
-    let moduleKey = "\(engineId):module:\(name)"
-    if let registeredCode = moduleCodeRegistry[moduleKey] {
-        code = registeredCode
-    }
-    // 2. 尝试从文件系统加载
-    else if let basePath = moduleConfigRegistry["\(engineId):basePath"] {
-        let baseURL = URL(fileURLWithPath: basePath)
-        // 尝试多种文件扩展名
-        let extensions = ["", ".js", ".mjs"]
-        for ext in extensions {
-            let fileURL = baseURL.appendingPathComponent(name + ext)
-            if let fileCode = try? String(contentsOf: fileURL, encoding: .utf8) {
-                code = fileCode
-                break
-            }
-        }
-    }
-    // 3. 尝试从 Bundle 加载
-    else {
-        if let url = Bundle.main.url(forResource: name, withExtension: nil) ??
-                    Bundle.main.url(forResource: name, withExtension: "js") {
-            code = try? String(contentsOf: url, encoding: .utf8)
-        }
-    }
-    
-    guard let moduleCode = code else {
-        // 返回 nil 会让 QuickJS 自动抛出 "could not load module" 错误
+
+    guard let moduleCode = resolveModuleSource(engineId: engineId, moduleName: name) else {
+        let message = "could not load module '\(name)'"
+        let errorValue = message.withCString { JS_NewString(ctx, $0) }
+        _ = JS_Throw(ctx, errorValue)
         return nil
     }
     
@@ -212,65 +184,64 @@ extension QuickJSEngine {
         // 使用 ctx 指针地址作为唯一标识
         return "\(UInt(bitPattern: ctx))"
     }
-    
+
     @discardableResult
-    public func evaluate(_ code: String, filename: String = "eval", asModule: Bool = false) throws -> Any? {
-        let evalType = asModule ? (JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY) : JS_EVAL_TYPE_GLOBAL
-        
-        var result = code.withCString { codePtr in
+    public func evaluate(_ code: String, filename: String = "eval") throws -> Any? {
+        let result = code.withCString { codePtr in
             filename.withCString { filenamePtr in
-                JS_Eval(ctx, codePtr, strlen(codePtr), filenamePtr, Int32(evalType))
+                JS_Eval(ctx, codePtr, strlen(codePtr), filenamePtr, JS_EVAL_TYPE_GLOBAL)
             }
         }
         
-        // 检查编译异常
         if JS_IsException(result) {
-            let error = getException() ?? QuickJSError.evaluationFailed
-            throw error
-        }
-        
-        // 如果是模块，JS_Eval 只是编译，需要调用 JS_EvalFunction 来执行
-        if asModule {
-            // JS_EvalFunction 接管 result 的所有权
-            result = JS_EvalFunction(ctx, result)
-            
-            // 检查执行异常
-            if JS_IsException(result) {
-                let error = getException() ?? QuickJSError.evaluationFailed
-                // JS_FreeValue(ctx, result) handled by defer
-                throw error
-            }
-        }
-        
-        defer {
             JS_FreeValue(ctx, result)
+            throw getException() ?? QuickJSError.evaluationFailed
         }
         
-        // 执行 pending jobs
+        defer { JS_FreeValue(ctx, result) }
+        
         try executePendingJobs()
         
-        // 检查执行后是否有待处理的异常
         if JS_HasException(ctx) {
-            let error = getException() ?? QuickJSError.unknownError
-            throw error
+            throw getException() ?? QuickJSError.unknownError
         }
         
-        if asModule {
-            return nil
-        } else {
-            let value = result.convert(ctx: ctx)
-            return value
-        }
+        return result.convert(ctx: ctx)
     }
     
     @discardableResult
-    public func evaluate(bundleFilename: String, asModule: Bool = false) throws -> Any? {
+    public func evaluate(bundleFilename: String) throws -> Any? {
         guard let url = Bundle.main.url(forResource: bundleFilename, withExtension: nil, subdirectory: "js") else {
             fatalError("not found file")
         }
         
         let code = try String(contentsOf: url, encoding: .utf8)
-        return try evaluate(code, filename: bundleFilename, asModule: asModule)
+        return try evaluate(code, filename: bundleFilename)
+    }
+    
+    public func loadModule(_ name: String) throws {
+        guard moduleNamespaces[name] == nil else {
+            return
+        }
+        
+        guard let code = resolveModuleSource(engineId: engineId, moduleName: name) else {
+            throw QuickJSError.moduleNotFound(name)
+        }
+        
+        let namespace = try compileModule(code, filename: name)
+        moduleNamespaces[name] = namespace
+    }
+    
+    public func unloadModule(_ name: String) {
+        guard let namespace = moduleNamespaces.removeValue(forKey: name) else {
+            return
+        }
+        
+        JS_FreeValue(ctx, namespace)
+    }
+    
+    public func isModuleLoaded(_ name: String) -> Bool {
+        moduleNamespaces[name] != nil
     }
     
     /// 执行所有 pending jobs（Promise microtasks）
@@ -299,6 +270,10 @@ extension QuickJSEngine {
     }
     
     private func getException() -> QuickJSError? {
+        guard JS_HasException(ctx) else {
+            return nil
+        }
+        
         let exception = JS_GetException(ctx)
         defer { JS_FreeValue(ctx, exception) }
         
@@ -317,11 +292,198 @@ extension QuickJSEngine {
             }
             JS_FreeValue(ctx, stackProp)
             
-            print("❌ JS Error: \(error)\n\(stackMessage)")
-            return QuickJSError.jsException(error) // Can include stack if we want
+            if stackMessage.isEmpty {
+                print("❌ JS Error: \(error)")
+            } else {
+                print("❌ JS Error: \(error)\n\(stackMessage)")
+            }
+            return QuickJSError.jsException(error)
         }
         
         return nil
+    }
+    
+    private func compileModule(_ code: String, filename: String) throws -> JSValue {
+        let compiled = code.withCString { codePtr in
+            filename.withCString { filenamePtr in
+                JS_Eval(ctx, codePtr, strlen(codePtr), filenamePtr, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY)
+            }
+        }
+        
+        if JS_IsException(compiled) {
+            JS_FreeValue(ctx, compiled)
+            throw getException() ?? QuickJSError.evaluationFailed
+        }
+        
+        let moduleDef = JSValueGetModulePtr(compiled)
+        let evalResult = JS_EvalFunction(ctx, compiled)
+        if JS_IsException(evalResult) {
+            JS_FreeValue(ctx, evalResult)
+            throw getException() ?? QuickJSError.evaluationFailed
+        }
+        defer { JS_FreeValue(ctx, evalResult) }
+        
+        try ensureModuleEvaluationSucceeded(evalResult)
+        
+        let namespace = JS_GetModuleNamespace(ctx, moduleDef)
+        if JS_IsException(namespace) {
+            JS_FreeValue(ctx, namespace)
+            throw getException() ?? QuickJSError.evaluationFailed
+        }
+        
+        return namespace
+    }
+    
+    private func ensureModuleEvaluationSucceeded(_ evalResult: JSValue) throws {
+        try executePendingJobs()
+        
+        if JS_HasException(ctx) {
+            throw getException() ?? QuickJSError.unknownError
+        }
+        
+        guard JS_IsPromise(evalResult) else {
+            return
+        }
+        
+        switch JS_PromiseState(ctx, evalResult) {
+        case JS_PROMISE_FULFILLED:
+            return
+            
+        case JS_PROMISE_REJECTED:
+            let errorValue = JS_PromiseResult(ctx, evalResult)
+            defer { JS_FreeValue(ctx, errorValue) }
+            throw jsError(from: errorValue)
+            
+        case JS_PROMISE_PENDING:
+            throw QuickJSError.jsException("Module evaluation is still pending")
+            
+        default:
+            throw QuickJSError.unknownError
+        }
+    }
+    
+    private func jsError(from value: JSValue) -> QuickJSError {
+        if let errorStr = JS_ToCString(ctx, value) {
+            var error = String(cString: errorStr)
+            JS_FreeCString(ctx, errorStr)
+            
+            let stackValue = JS_GetPropertyStr(ctx, value, "stack")
+            defer { JS_FreeValue(ctx, stackValue) }
+            
+            if !JS_IsUndefined(stackValue), let stackStr = JS_ToCString(ctx, stackValue) {
+                error += "\nStack Trace:\n\(String(cString: stackStr))"
+                JS_FreeCString(ctx, stackStr)
+            }
+            
+            return .jsException(error)
+        }
+        
+        return .unknownError
+    }
+    
+    private func releaseLoadedModules() {
+        for (_, namespace) in moduleNamespaces {
+            JS_FreeValue(ctx, namespace)
+        }
+        moduleNamespaces.removeAll()
+    }
+    
+    private func describe(root: JSRoot, path: JSPath) -> String {
+        switch root {
+        case .global:
+            return path.segments.joined(separator: ".")
+        case .module(let name):
+            let joined = path.segments.joined(separator: ".")
+            return joined.isEmpty ? "module(\(name))" : "module(\(name)).\(joined)"
+        }
+    }
+    
+    private func rootValue(for root: JSRoot) throws -> JSValue {
+        switch root {
+        case .global:
+            return JS_GetGlobalObject(ctx)
+        case .module(let name):
+            guard let namespace = moduleNamespaces[name] else {
+                throw QuickJSError.moduleNotLoaded(name)
+            }
+            return JS_DupValue(ctx, namespace)
+        }
+    }
+    
+    private func resolveContainer(
+        segments: ArraySlice<String>,
+        from root: JSRoot,
+        allowMissing: Bool
+    ) throws -> JSValue? {
+        var current = try rootValue(for: root)
+        var traversed: [String] = []
+        
+        for segment in segments {
+            if JS_IsUndefined(current) || JS_IsNull(current) {
+                JS_FreeValue(ctx, current)
+                if allowMissing {
+                    return nil
+                }
+                throw QuickJSError.propertyNotFound(describe(root: root, path: JSPath(traversed)))
+            }
+            
+            guard JS_IsObject(current) else {
+                let path = JSPath(traversed)
+                JS_FreeValue(ctx, current)
+                throw QuickJSError.notAnObject(describe(root: root, path: path))
+            }
+            
+            let next = segment.withCString { JS_GetPropertyStr(ctx, current, $0) }
+            if JS_IsException(next) {
+                JS_FreeValue(ctx, current)
+                throw getException() ?? QuickJSError.unknownError
+            }
+            
+            JS_FreeValue(ctx, current)
+            current = next
+            traversed.append(segment)
+        }
+        
+        return current
+    }
+    
+    private func resolveValue(_ path: JSPath, from root: JSRoot) throws -> JSValue {
+        guard !path.segments.isEmpty else {
+            throw QuickJSError.invalidPath
+        }
+        
+        guard let value = try resolveContainer(segments: ArraySlice(path.segments), from: root, allowMissing: false) else {
+            throw QuickJSError.propertyNotFound(describe(root: root, path: path))
+        }
+        return value
+    }
+    
+    private func resolveParent(_ path: JSPath, from root: JSRoot, allowMissing: Bool) throws -> (holder: JSValue, key: String)? {
+        guard let key = path.segments.last, !key.isEmpty else {
+            throw QuickJSError.invalidPath
+        }
+        
+        let parentSegments = path.segments.dropLast()
+        if parentSegments.isEmpty {
+            return (try rootValue(for: root), key)
+        }
+        
+        guard let holder = try resolveContainer(segments: parentSegments, from: root, allowMissing: allowMissing) else {
+            return nil
+        }
+        
+        if JS_IsUndefined(holder) || JS_IsNull(holder) {
+            JS_FreeValue(ctx, holder)
+            return nil
+        }
+        
+        guard JS_IsObject(holder) else {
+            let holderPath = JSPath(Array(parentSegments))
+            JS_FreeValue(ctx, holder)
+            throw QuickJSError.notAnObject(describe(root: root, path: holderPath))
+        }
+        
+        return (holder, key)
     }
     
     private func setupConsole() {
@@ -353,459 +515,6 @@ extension QuickJSEngine {
         """)
     }
     
-    func setupAxios() {
-        injectAsyncFunction(name: "__native_axios_request__") { args in
-            guard let config = args.first as? [String: Any],
-                  let urlString = config["url"] as? String,
-                  let url = URL(string: urlString) else {
-                throw QuickJSError.jsException("Invalid URL")
-            }
-            
-            let method = (config["method"] as? String)?.uppercased() ?? "GET"
-            
-            // Handle params
-            var finalUrl = url
-            if let params = config["params"] as? [String: Any],
-               var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-                var queryItems = components.queryItems ?? []
-                for (key, value) in params {
-                    queryItems.append(URLQueryItem(name: key, value: "\(value)"))
-                }
-                components.queryItems = queryItems
-                if let u = components.url {
-                    finalUrl = u
-                }
-            }
-            
-            var isJSON = false
-            var request = URLRequest(url: finalUrl)
-            request.httpMethod = method
-            
-            if let headers = config["headers"] as? [String: String] {
-                for (k, v) in headers {
-                    request.addValue(v, forHTTPHeaderField: k)
-                }
-            }
-            
-            // Handle body if present
-            if let data = config["data"] {
-                if let str = data as? String {
-                    request.httpBody = str.data(using: .utf8)
-                }
-            }
-
-            let (data, response) = try await URLSession.shared.data(for: request)
-            
-            guard let httpResponse = response as? HTTPURLResponse else {
-                 throw QuickJSError.jsException("Invalid response")
-            }
-            
-            let dataString = String(data: data, encoding: .utf8) ?? ""
-            let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? ""
-            // Optional
-            if contentType.contains("application/json") {
-                isJSON = true
-            }
-            if let header = request.value(forHTTPHeaderField: "Accept"), header.contains("application/json") {
-                isJSON = true
-            }
-            
-            if dataString.trim().hasPrefix("{") {
-                if let _ = try? JSONSerialization.jsonObject(with: data) {
-                    isJSON = true
-                }
-            }
-            
-            let payload: Any = if isJSON {
-                try JSONSerialization.jsonObject(with: data)
-            } else {
-                dataString
-            }
-            
-            if httpResponse.statusCode < 200 || httpResponse.statusCode >= 400 {
-                if dataString.contains("<html") {
-                    if let soup = try? SwiftSoup.parse(dataString), let text = try? soup.body()?.text().trim() {
-                        print("[warn]", text)
-                        throw QuickJSError.accessFailed(String(text.prefix(200)))
-                    }
-                }
-            }
-            
-            return [
-                "status": httpResponse.statusCode,
-                "statusText": HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode),
-                "data": payload,
-                "headers": httpResponse.allHeaderFields
-            ]
-        }
-        
-        let axiosPolyfill = """
-        var axios = function(config) {
-            return __native_axios_request__(config);
-        };
-        
-        axios.request = function(config) {
-            return __native_axios_request__(config);
-        };
-        
-        axios.get = function(url, config) {
-            // print('axios.get called');
-            return __native_axios_request__(Object.assign({}, config, { method: 'GET', url: url }));
-        };
-        
-        axios.post = function(url, data, config) {
-            return __native_axios_request__(Object.assign({}, config, { method: 'POST', url: url, data: data }));
-        };
-        
-        axios.default = axios;
-        
-        module.exports = axios;
-        """
-        
-        nativeCommonJSRegistry["\(engineId):commonjs:axios"] = axiosPolyfill
-    }
-    
-    func setupCheerio() {
-        // MARK: - Native Cheerio Implementation (SwiftSoup)
-        
-        // __native_cheerio_load__(html) -> docHandle
-        injectFunction(name: "__native_cheerio_load__") { args in
-            guard let html = args.first as? String else { return nil }
-            do {
-                let doc = try SwiftSoup.parse(html)
-                let handle = UUID().uuidString
-                cheerioDocuments[handle] = doc
-                // fputs("Cheerio loaded doc: \(handle)\n", stderr)
-                return handle
-            } catch {
-                print("Cheerio parse error: \(error)")
-                return nil
-            }
-        }
-        
-        // __native_cheerio_select__(handle, selector) -> [elementHandle]
-        injectFunction(name: "__native_cheerio_select__") { args in
-            guard args.count >= 2,
-                  let handle = args[0] as? String,
-                  let selector = args[1] as? String else { return [] }
-            
-            var root: SwiftSoup.Element? = cheerioDocuments[handle]
-            if root == nil {
-                root = cheerioElements[handle]
-            }
-            
-            guard let element = root else { return [] }
-            
-            do {
-                let elements = try element.select(selector)
-                var resultHandles: [String] = []
-                for el in elements {
-                    let elHandle = UUID().uuidString
-                    cheerioElements[elHandle] = el
-                    resultHandles.append(elHandle)
-                }
-                // fputs("Cheerio select '\(selector)' on \(handle) found \(resultHandles.count) elements\n", stderr)
-                return resultHandles
-            } catch {
-                print("Cheerio select error: \(error)")
-                return []
-            }
-        }
-        
-        // __native_cheerio_element_attr__(handle, key) -> String?
-        injectFunction(name: "__native_cheerio_element_attr__") { args in
-            guard args.count >= 2,
-                  let handle = args[0] as? String,
-                  let key = args[1] as? String,
-                  let element = cheerioElements[handle] else { return nil }
-            
-            let val = try? element.attr(key)
-            // print("attr(\(key)) -> \(val ?? "nil")")
-            return val
-        }
-        
-        // __native_cheerio_element_text__(handle) -> String
-        injectFunction(name: "__native_cheerio_element_text__") { args in
-             guard let handle = args.first as? String,
-                   let element = cheerioElements[handle] else { return "" }
-             return (try? element.text()) ?? ""
-        }
-        
-        // __native_cheerio_element_data__(handle, key) -> Any?
-        injectFunction(name: "__native_cheerio_element_data__") { args in
-            guard args.count >= 2,
-                  let handle = args[0] as? String,
-                  let key = args[1] as? String,
-                  let element = cheerioElements[handle] else { return nil }
-            
-            // Try data-key first
-            if let val = try? element.attr("data-\(key)"), !val.isEmpty {
-                 return val
-            }
-            // Fallback to exact key 
-            let direct = try? element.attr(key)
-            // fputs("data(\(key)) -> data-\(key): \( (try? element.attr("data-\(key)")) ?? "nil"), key: \(direct ?? "nil")\n", stderr)
-            return direct
-        }
-        
-        // __native_cheerio_element_find__(handle, selector) -> [elementHandle]
-        // Actually select covers this if we treat handles uniformly
-        
-        // __native_cheerio_element_parent__(handle) -> String?
-        injectFunction(name: "__native_cheerio_element_parent__") { args in
-            guard let handle = args.first as? String,
-                  let element = cheerioElements[handle] else { return nil }
-            
-            if let parent = element.parent() {
-                let pHandle = UUID().uuidString
-                cheerioElements[pHandle] = parent
-                return pHandle
-            }
-            return nil
-        }
-        
-        // __native_cheerio_element_children__(handle) -> [String]
-        injectFunction(name: "__native_cheerio_element_children__") { args in
-            guard let handle = args.first as? String,
-                  let element = cheerioElements[handle] else { return [] }
-            
-            let children = element.children()
-            var handles: [String] = []
-            for child in children {
-                let cHandle = UUID().uuidString
-                cheerioElements[cHandle] = child
-                handles.append(cHandle)
-            }
-            return handles
-        }
-        
-        // __native_cheerio_element_next__(handle) -> String?
-        injectFunction(name: "__native_cheerio_element_next__") { args in
-            guard let handle = args.first as? String,
-                  let element = cheerioElements[handle] else { return nil }
-            
-            if let next = try? element.nextElementSibling() {
-                let nHandle = UUID().uuidString
-                cheerioElements[nHandle] = next
-                return nHandle
-            }
-            return nil
-        }
-        
-        // __native_cheerio_element_prev__(handle) -> String?
-        injectFunction(name: "__native_cheerio_element_prev__") { args in
-            guard let handle = args.first as? String,
-                  let element = cheerioElements[handle] else { return nil }
-            
-            if let prev = try? element.previousElementSibling() {
-                let pHandle = UUID().uuidString
-                cheerioElements[pHandle] = prev
-                return pHandle
-            }
-            return nil
-        }
-        
-        // __native_cheerio_element_siblings__(handle) -> [String]
-        injectFunction(name: "__native_cheerio_element_siblings__") { args in
-            guard let handle = args.first as? String,
-                  let element = cheerioElements[handle] else { return [] }
-            
-            let siblings = element.siblingElements()
-            var handles: [String] = []
-            for sib in siblings {
-                let sHandle = UUID().uuidString
-                cheerioElements[sHandle] = sib
-                handles.append(sHandle)
-            }
-            return handles
-        }
-
-        // __native_cheerio_element_tagName__(handle) -> String
-        injectFunction(name: "__native_cheerio_element_tagName__") { args in
-             guard let handle = args.first as? String,
-                   let element = cheerioElements[handle] else { return "" }
-             return element.tagName()
-        }
-
-
-        
-        let cheerioPolyfill = """
-        module.exports = {
-            load: function(html) {
-                var docHandle = __native_cheerio_load__(html);
-                
-                // The 'root' selector function
-                var loadFn = function(selector, context) {
-                    // context support
-                    if (context && context.cheerioHandle) {
-                         return $(context).find(selector);
-                    }
-                    
-                    var handles = __native_cheerio_select__(docHandle, selector);
-                    return createSelection(handles);
-                };
-                
-                function createSelection(handles) {
-                    // deduplicate handles if needed? For now just wrap.
-                    // Real cheerio allows array-like access
-                    var selection = handles.map(h => {
-                         var obj = { cheerioHandle: h };
-                         // Add implicit properties
-                         Object.defineProperty(obj, 'tagName', {
-                             get: function() { 
-                                 return __native_cheerio_element_tagName__(this.cheerioHandle);
-                             },
-                             enumerable: true
-                         });
-                         // type/nodeType?
-                         return obj;
-                    });
-                    
-                    // Array-like properties
-                    selection.length = handles.length;
-                    
-                    // --- Traversal ---
-                    
-                    selection.find = function(sel) {
-                        var allHandles = [];
-                        for (var i = 0; i < this.length; i++) {
-                            var subHandles = __native_cheerio_select__(this[i].cheerioHandle, sel);
-                            allHandles = allHandles.concat(subHandles);
-                        }
-                        return createSelection(allHandles);
-                    };
-                    
-                    selection.parent = function() {
-                        var newHandles = [];
-                        var seen = {};
-                        for (var i = 0; i < this.length; i++) {
-                            var h = __native_cheerio_element_parent__(this[i].cheerioHandle);
-                            if (h && !seen[h]) {
-                                seen[h] = true;
-                                newHandles.push(h);
-                            }
-                        }
-                        return createSelection(newHandles);
-                    };
-                    
-                    selection.children = function() {
-                        var allHandles = [];
-                        for (var i = 0; i < this.length; i++) {
-                            var kids = __native_cheerio_element_children__(this[i].cheerioHandle);
-                            allHandles = allHandles.concat(kids);
-                        }
-                        return createSelection(allHandles);
-                    };
-                    
-                    selection.next = function() {
-                        var newHandles = [];
-                        for (var i = 0; i < this.length; i++) {
-                            var h = __native_cheerio_element_next__(this[i].cheerioHandle);
-                            if (h) newHandles.push(h);
-                        }
-                        return createSelection(newHandles);
-                    };
-                    
-                    selection.prev = function() {
-                        var newHandles = [];
-                        for (var i = 0; i < this.length; i++) {
-                            var h = __native_cheerio_element_prev__(this[i].cheerioHandle);
-                            if (h) newHandles.push(h);
-                        }
-                        return createSelection(newHandles);
-                    };
-                    
-                    selection.siblings = function() {
-                        var allHandles = [];
-                        for (var i = 0; i < this.length; i++) {
-                            var sibs = __native_cheerio_element_siblings__(this[i].cheerioHandle);
-                            allHandles = allHandles.concat(sibs);
-                        }
-                        return createSelection(allHandles);
-                    };
-                    
-                    selection.first = function() {
-                         return this.eq(0);
-                    };
-                    
-                    selection.last = function() {
-                         return this.eq(this.length - 1);
-                    };
-                    
-                    selection.eq = function(index) {
-                         if (index >= 0 && index < this.length) {
-                             return createSelection([handles[index]]);
-                         }
-                         return createSelection([]);
-                    };
-
-                    selection.get = function(index) {
-                         if (index === undefined) {
-                             return handles; // logic divergence from real cheerio which returns nodes
-                         }
-                         if (index >= 0 && index < this.length) {
-                             return this[index];
-                         }
-                         return undefined;
-                    };
-                    
-                    // --- Manipulation / Access ---
-
-                    selection.text = function() {
-                        return this.map(el => __native_cheerio_element_text__(el.cheerioHandle)).join("");
-                    };
-                    
-                    selection.attr = function(key) {
-                        if (this.length === 0) return undefined;
-                        return __native_cheerio_element_attr__(this[0].cheerioHandle, key);
-                    };
-                    
-                    selection.data = function(key) {
-                         if (this.length === 0) return undefined;
-                         return __native_cheerio_element_data__(this[0].cheerioHandle, key);
-                    };
-                    
-                    // --- Util ---
-
-                    selection.each = function(callback) {
-                         for (var i = 0; i < this.length; i++) {
-                             // callback(index, element)
-                             callback(i, this[i]); 
-                         }
-                         return this;
-                    };
-                    
-                    selection.map = function(callback) {
-                        var results = [];
-                        for (var i = 0; i < this.length; i++) {
-                            results.push(callback(this[i], i));
-                        }
-                        return results;
-                    };
-                    
-                    return selection;
-                }
-                
-                var $ = function(arg) {
-                    if (typeof arg === 'string') {
-                        return loadFn(arg);
-                    }
-                    if (arg && arg.cheerioHandle) {
-                        return createSelection([arg.cheerioHandle]);
-                    }
-                    if (Array.isArray(arg)) {
-                         var handles = arg.map(a => a.cheerioHandle).filter(h => h);
-                         return createSelection(handles);
-                    }
-                    return createSelection([]);
-                }
-                
-                return $;
-            }
-        };
-        """
-        nativeCommonJSRegistry["\(engineId):commonjs:cheerio"] = cheerioPolyfill
-    }
 }
 
 // MARK: - Native Function Registry
@@ -814,12 +523,6 @@ extension QuickJSEngine {
 /// Key 格式: "engineId:functionName"
 nonisolated(unsafe) private var nativeFunctionRegistry: [String: ([Any]) -> Any?] = [:]
 nonisolated(unsafe) private var nativeAsyncFunctionRegistry: [String: ([Any]) async throws -> Any?] = [:]
-/// CommonJS 模块代码注册表 (key: "engineId:commonjs:moduleName" -> code)
-nonisolated(unsafe) private var nativeCommonJSRegistry: [String: String] = [:]
-
-// Mark: - SwiftSoup storage
-nonisolated(unsafe) private var cheerioDocuments: [String: SwiftSoup.Document] = [:]
-nonisolated(unsafe) private var cheerioElements: [String: SwiftSoup.Element] = [:]
 
 /// C 回调函数 - 同步版本
 private func syncNativeFunctionCallback(
@@ -998,75 +701,75 @@ extension QuickJSEngine {
         JS_FreeValue(ctx, global)
     }
     
-    // MARK: - Call JavaScript Functions
-    
-    /// 解析属性路径，返回 (function, thisObject)
-    /// 注意：返回的 JSValue 需要调用者释放
-    private func resolveFunction(path: String) -> (JSValue, JSValue)? {
-        let global = JS_GetGlobalObject(ctx)
-        
-        let components = path.split(separator: ".")
-        if components.isEmpty {
-            JS_FreeValue(ctx, global)
-            return nil
-        }
-        
-        var currentObj = global
-        var parentObj = JS_DupValue(ctx, global) // Initial parent is global
-        // Note: global is already retained by JS_GetGlobalObject
-        
-        for component in components {
-            let propertyName = String(component)
-            let nextObj = propertyName.withCString { JS_GetPropertyStr(ctx, currentObj, $0) }
-            
-            // Should release previous parent unless it's the very first global (which we handle)
-            // Actually, we need to manage references carefully.
-            
-            // Release old parent
-            JS_FreeValue(ctx, parentObj)
-            
-            // Current object becomes the new parent for the next step
-            parentObj = currentObj
-            
-            // Next object becomes current
-            currentObj = nextObj
-            
-            if JS_IsUndefined(currentObj) || JS_IsNull(currentObj) {
-                JS_FreeValue(ctx, parentObj)
-                JS_FreeValue(ctx, currentObj)
-                return nil
-            }
-        }
-        
-        // At the end:
-        // currentObj is the function
-        // parentObj is the 'this' context (the object containing the function)
-        
-        // However, if path was just "test", parentObj is global, which is correct.
-        
-        return (currentObj, parentObj)
+    public func get(_ path: JSPath, from root: JSRoot = .global) throws -> Any? {
+        let value = try resolveValue(path, from: root)
+        defer { JS_FreeValue(ctx, value) }
+        return value.convert(ctx: ctx)
     }
-
-    /// 调用 JavaScript 全局函数
-    /// - Parameters:
-    ///   - name: 函数名称 (支持点符号，如 "module.exports.test")
-    ///   - args: 参数列表
-    /// - Returns: 函数返回值（转换为 Swift 类型）
+    
+    public func set(_ path: JSPath, value: Any?, on root: JSRoot = .global) throws {
+        guard let (holder, key) = try resolveParent(path, from: root, allowMissing: false) else {
+            throw QuickJSError.propertyNotFound(describe(root: root, path: path))
+        }
+        defer { JS_FreeValue(ctx, holder) }
+        
+        let jsValue = value.toJSValue(ctx: ctx)
+        let result = key.withCString { JS_SetPropertyStr(ctx, holder, $0, jsValue) }
+        if result < 0 {
+            throw getException() ?? QuickJSError.unknownError
+        }
+    }
+    
+    public func has(_ path: JSPath, on root: JSRoot = .global) throws -> Bool {
+        guard let (holder, key) = try resolveParent(path, from: root, allowMissing: true) else {
+            return false
+        }
+        defer { JS_FreeValue(ctx, holder) }
+        
+        let atom = JS_NewAtom(ctx, key)
+        defer { JS_FreeAtom(ctx, atom) }
+        
+        let result = JS_HasProperty(ctx, holder, atom)
+        if result < 0 {
+            throw getException() ?? QuickJSError.unknownError
+        }
+        return result == 1
+    }
+    
     @discardableResult
-    public func call(_ name: String, args: [Any] = []) throws -> Any? {
-        guard let (jsFunc, thisObj) = resolveFunction(path: name) else {
-             throw QuickJSError.functionNotFound(name)
+    public func delete(_ path: JSPath, on root: JSRoot = .global) throws -> Bool {
+        guard let (holder, key) = try resolveParent(path, from: root, allowMissing: true) else {
+            return false
         }
-        defer {
-            JS_FreeValue(ctx, jsFunc)
-            JS_FreeValue(ctx, thisObj)
+        defer { JS_FreeValue(ctx, holder) }
+        
+        let atom = JS_NewAtom(ctx, key)
+        defer { JS_FreeAtom(ctx, atom) }
+        
+        let result = JS_DeleteProperty(ctx, holder, atom, 0)
+        if result < 0 {
+            throw getException() ?? QuickJSError.unknownError
+        }
+        return result == 1
+    }
+    
+    @discardableResult
+    public func call(_ path: JSPath, args: [Any] = [], on root: JSRoot = .global) throws -> Any? {
+        guard let (holder, key) = try resolveParent(path, from: root, allowMissing: false) else {
+            throw QuickJSError.functionNotFound(describe(root: root, path: path))
+        }
+        defer { JS_FreeValue(ctx, holder) }
+        
+        let function = key.withCString { JS_GetPropertyStr(ctx, holder, $0) }
+        if JS_IsException(function) {
+            throw getException() ?? QuickJSError.unknownError
+        }
+        defer { JS_FreeValue(ctx, function) }
+        
+        guard !JS_IsUndefined(function), !JS_IsNull(function), JS_IsFunction(ctx, function) else {
+            throw QuickJSError.functionNotFound(describe(root: root, path: path))
         }
         
-        guard JS_IsFunction(ctx, jsFunc) else {
-            throw QuickJSError.functionNotFound(name)
-        }
-        
-        // 转换参数
         var jsArgs = args.map { Optional($0).toJSValue(ctx: ctx) }
         defer {
             for arg in jsArgs {
@@ -1074,16 +777,13 @@ extension QuickJSEngine {
             }
         }
         
-        // 调用函数
         let result = jsArgs.withUnsafeMutableBufferPointer { argsPtr -> JSValue in
-            JS_Call(ctx, jsFunc, thisObj, Int32(args.count), argsPtr.baseAddress)
+            JS_Call(ctx, function, holder, Int32(args.count), argsPtr.baseAddress)
         }
         defer { JS_FreeValue(ctx, result) }
         
-        // 执行 pending jobs
         try executePendingJobs()
         
-        // 检查异常
         if JS_IsException(result) {
             throw getException() ?? QuickJSError.unknownError
         }
@@ -1091,25 +791,22 @@ extension QuickJSEngine {
         return result.convert(ctx: ctx)
     }
     
-    /// 调用 JavaScript 全局函数（支持 Promise，异步等待结果）
-    /// - Parameters:
-    ///   - name: 函数名称 (支持点符号，如 "module.exports.test")
-    ///   - args: 参数列表
-    /// - Returns: Promise 解析后的值
-    public func asyncCall(_ name: String, args: [Any] = []) async throws -> Any? {
-        guard let (jsFunc, thisObj) = resolveFunction(path: name) else {
-             throw QuickJSError.functionNotFound(name)
+    public func asyncCall(_ path: JSPath, args: [Any] = [], on root: JSRoot = .global) async throws -> Any? {
+        guard let (holder, key) = try resolveParent(path, from: root, allowMissing: false) else {
+            throw QuickJSError.functionNotFound(describe(root: root, path: path))
         }
-        defer {
-            JS_FreeValue(ctx, jsFunc)
-            JS_FreeValue(ctx, thisObj)
+        defer { JS_FreeValue(ctx, holder) }
+        
+        let function = key.withCString { JS_GetPropertyStr(ctx, holder, $0) }
+        if JS_IsException(function) {
+            throw getException() ?? QuickJSError.unknownError
+        }
+        defer { JS_FreeValue(ctx, function) }
+        
+        guard !JS_IsUndefined(function), !JS_IsNull(function), JS_IsFunction(ctx, function) else {
+            throw QuickJSError.functionNotFound(describe(root: root, path: path))
         }
         
-        guard JS_IsFunction(ctx, jsFunc) else {
-            throw QuickJSError.functionNotFound(name)
-        }
-        
-        // 转换参数
         var jsArgs = args.map { Optional($0).toJSValue(ctx: ctx) }
         defer {
             for arg in jsArgs {
@@ -1117,27 +814,22 @@ extension QuickJSEngine {
             }
         }
         
-        // 调用函数
         let result = jsArgs.withUnsafeMutableBufferPointer { argsPtr -> JSValue in
-            JS_Call(ctx, jsFunc, thisObj, Int32(args.count), argsPtr.baseAddress)
+            JS_Call(ctx, function, holder, Int32(args.count), argsPtr.baseAddress)
         }
         
-        // 执行 pending jobs
         try executePendingJobs()
         
-        // 检查异常
         if JS_IsException(result) {
             JS_FreeValue(ctx, result)
             throw getException() ?? QuickJSError.unknownError
         }
         
-        // 如果不是 Promise，直接返回结果
         guard JS_IsPromise(result) else {
             defer { JS_FreeValue(ctx, result) }
             return result.convert(ctx: ctx)
         }
         
-        // 等待 Promise 完成
         return try await waitForPromise(result)
     }
     
@@ -1193,50 +885,6 @@ extension QuickJSEngine {
             }
         }
     }
-    
-    // MARK: - CommonJS Evaluation
-    
-    /// 执行 CommonJS 风格的代码并返回 module.exports
-    /// - Parameters:
-    ///   - code: JavaScript 代码 (可以使用 module.exports = ...)
-    ///   - filename: 虚拟文件名
-    /// - Returns: module.exports 的值
-    @discardableResult
-    public func evaluateCommonJS(_ code: String, filename: String = "commonjs_eval") throws -> Any? {
-        // 包装代码以捕获 exports
-        let wrappedCode = """
-        (function() {
-            var module = { exports: {} };
-            var exports = module.exports;
-            var require = globalThis.require;
-            
-            (function(exports, require, module) {
-                \(code)
-            })(exports, require, module);
-            
-            return module.exports;
-        })()
-        """
-        
-        return try evaluate(wrappedCode, filename: filename)
-    }
-    
-    /// 从 Bundle 加载并执行 CommonJS 模块，返回 exports
-    /// - Parameters:
-    ///   - filename: Bundle 中的文件名
-    ///   - bundle: 所在 Bundle
-    /// - Returns: module.exports 的值
-    @discardableResult
-    public func loadCommonJSModule(_ filename: String, in bundle: Bundle = .main) throws -> Any? {
-        guard let url = bundle.url(forResource: filename, withExtension: nil) else {
-            throw QuickJSError.moduleNotFound(filename)
-        }
-        
-        let code = try String(contentsOf: url, encoding: .utf8)
-        let name = url.lastPathComponent
-        return try evaluateCommonJS(code, filename: name)
-    }
-    
     /// 清理注册的函数和模块（在 deinit 中调用）
     func cleanupRegisteredFunctions() {
         let prefix = "\(engineId):"
@@ -1244,41 +892,39 @@ extension QuickJSEngine {
         nativeAsyncFunctionRegistry = nativeAsyncFunctionRegistry.filter { !$0.key.hasPrefix(prefix) }
         moduleCodeRegistry = moduleCodeRegistry.filter { !$0.key.hasPrefix(prefix) }
         moduleConfigRegistry = moduleConfigRegistry.filter { !$0.key.hasPrefix(prefix) }
-        nativeCommonJSRegistry = nativeCommonJSRegistry.filter { !$0.key.hasPrefix(prefix) }
-        
-        // Clean up Cheerio objects? 
-        // Ideally we'd map them to engineId too, but for now assuming global cleanup or weak refs isn't easy with UUID strings.
-        // Let's sweep all for now or just prefix keys if we wanted multi-engine safety. 
-        // For simplicity in this task, we won't strictly scope Cheerio objects since they are just DOM trees in memory.
+        moduleResolverRegistry = moduleResolverRegistry.filter { !$0.key.hasPrefix(prefix) }
     }
 }
 
 public enum QuickJSError: Error, LocalizedError {
-    case engineDeallocated
-    case contextNotAvailable
+    case invalidPath
     case functionNotFound(String)
+    case propertyNotFound(String)
+    case notAnObject(String)
     case moduleNotFound(String)
+    case moduleNotLoaded(String)
     case jsException(String)
     case evaluationFailed
-    case accessFailed(String)
     case unknownError
     
     public var errorDescription: String? {
         switch self {
-        case .engineDeallocated:
-            return "QuickJS engine was deallocated"
-        case .contextNotAvailable:
-            return "JavaScript context is not available"
+        case .invalidPath:
+            return "JavaScript path is invalid"
         case .functionNotFound(let name):
             return "JavaScript function '\(name)' not found"
+        case .propertyNotFound(let name):
+            return "JavaScript property '\(name)' not found"
+        case .notAnObject(let name):
+            return "JavaScript value at '\(name)' is not an object"
         case .moduleNotFound(let name):
             return "Module '\(name)' not found"
+        case .moduleNotLoaded(let name):
+            return "Module '\(name)' is not loaded"
         case .jsException(let message):
             return "JavaScript error: \(message)"
         case .evaluationFailed:
             return "JavaScript evaluation failed"
-        case .accessFailed(let message):
-            return message
         case .unknownError:
             return "Unknown JavaScript error"
         }
